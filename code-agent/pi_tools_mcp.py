@@ -21,24 +21,29 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import difflib
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
 MAX_LINE_CHARS = 2000              # 单行超长截断
 MAX_OUTPUT_BYTES = 50 * 1024       # 单次返回给模型的文本上限 50KB（同 Pi）
 BASH_MAX_LINES = 2000              # bash 输出保留尾部 2000 行（同 Pi）
+LOG_DIR = os.path.join(tempfile.gettempdir(), "pi-tools-mcp")   # bash 输出日志目录
+LOG_MAX_AGE = 24 * 3600            # 启动时清理超过 1 天的旧日志
 IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -55,7 +60,8 @@ Guidelines:
 - Use edit for precise changes. oldText must match the file EXACTLY (including whitespace) and be unique; include surrounding lines to make it unique.
 - Use write only for new files or complete rewrites.
 - Relative paths are resolved against the project root; bash runs with the project root as its working directory.
-- bash runs synchronously. For long-running processes (dev servers, watchers, REPLs) use tmux.
+- edit/write keep a file's original encoding (UTF-8, UTF-8 with BOM, GBK/GB18030, UTF-16) and line endings. edit refuses files it cannot decode losslessly; convert those with bash (e.g. iconv) first.
+- bash returns as soon as the shell exits; jobs started with `&` keep running in the background. For long-running processes (dev servers, watchers, REPLs) prefer tmux so you can check their output later.
 - Keep task state in files (e.g. TODO.md, PLAN.md) instead of memory.
 - When summarizing your actions, answer in plain text; do not use cat/echo to display what you did."""
 
@@ -75,6 +81,7 @@ class Config:
 
 
 CFG = Config()
+_UMASK = 0o022
 
 
 def _augment_path() -> None:
@@ -90,6 +97,22 @@ def _augment_path() -> None:
         if d not in parts and os.path.isdir(d):
             parts.append(d)
     os.environ["PATH"] = os.pathsep.join(p for p in parts if p)
+
+
+def _ensure_utf8_locale() -> None:
+    """GUI 应用拉起的进程通常没有 LANG/LC_*，命令会退回 C locale（按字节处理多字节字符）。
+    没有任何 locale 变量时补一个 UTF-8 locale；用户已经设置的不覆盖。"""
+    if any(os.environ.get(k) for k in ("LC_ALL", "LC_CTYPE", "LANG")):
+        return
+    os.environ["LANG"] = "en_US.UTF-8" if sys.platform == "darwin" else "C.UTF-8"
+
+
+def _prepare_env() -> None:
+    global _UMASK
+    _augment_path()
+    _ensure_utf8_locale()
+    _UMASK = os.umask(0)
+    os.umask(_UMASK)
 
 
 def resolve_path(p: str) -> str:
@@ -112,6 +135,83 @@ def _clip_bytes(text: str, limit: int) -> str:
     if len(b) <= limit:
         return text
     return b[:limit].decode("utf-8", errors="ignore")
+
+
+# --------------------------------------------------------------------------- #
+# 文本编码：只接受能无损往返的解码，保证 edit/write 不会破坏没改动的部分
+# --------------------------------------------------------------------------- #
+_BOMS = [
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+]
+
+
+def _decode_text(raw: bytes):
+    """返回 (text, encoding, bom)。无法无损解码时返回 None。
+
+    依次尝试：带 BOM 的 UTF-8/UTF-16 → UTF-8 → GB18030（兼容 GBK/GB2312）。
+    GB18030 必须解码后再编码回去与原始字节完全一致才算成功。"""
+    for bom, enc in _BOMS:
+        if raw.startswith(bom):
+            try:
+                text = raw[len(bom):].decode(enc)
+            except UnicodeDecodeError:
+                return None
+            return text, enc, bom
+    try:
+        return raw.decode("utf-8"), "utf-8", b""
+    except UnicodeDecodeError:
+        pass
+    try:
+        text = raw.decode("gb18030")
+        if text.encode("gb18030") == raw:
+            return text, "gb18030", b""
+    except (UnicodeDecodeError, UnicodeEncodeError):
+        pass
+    return None
+
+
+def _encoding_label(enc: str, bom: bytes) -> str:
+    if enc == "utf-8":
+        return "UTF-8 with BOM" if bom else "UTF-8"
+    if enc == "gb18030":
+        return "GB18030/GBK"
+    return enc.upper() + (" with BOM" if bom else "")
+
+
+def _encode_text(text: str, enc: str, bom: bytes, path: str) -> bytes:
+    try:
+        return bom + text.encode(enc)
+    except UnicodeEncodeError as e:
+        bad = text[e.start:e.end]
+        raise ToolError(
+            f"{path} is encoded as {_encoding_label(enc, bom)}, which cannot represent {bad!r}. "
+            f"Nothing was written. Use characters that exist in this encoding, or convert the file "
+            f"to UTF-8 first (e.g. with iconv via bash).")
+
+
+def _atomic_write(path: str, data: bytes) -> None:
+    """先写同目录临时文件再 os.replace，避免中途失败留下半个文件；保留原文件权限；
+    路径是符号链接时写到链接指向的文件，不替换链接本身。"""
+    target = os.path.realpath(path) if os.path.islink(path) else path
+    parent = os.path.dirname(target) or "."
+    os.makedirs(parent, exist_ok=True)
+    mode = stat.S_IMODE(os.stat(target).st_mode) if os.path.exists(target) else (0o666 & ~_UMASK)
+    fd, tmp = tempfile.mkstemp(prefix=".pi-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------- #
@@ -138,9 +238,19 @@ def tool_read(args: dict) -> list:
 
     with open(path, "rb") as f:
         raw = f.read()
-    if b"\x00" in raw[:8192]:
+    utf16 = raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
+    if not utf16 and b"\x00" in raw[:8192]:
         raise ToolError(f"{path} looks like a binary file; use bash (e.g. `file`, `xxd | head`) instead.")
-    text = raw.decode("utf-8", errors="replace")
+    decoded = _decode_text(raw)
+    enc_note = ""
+    if decoded is None:
+        text = raw.decode("utf-8", errors="replace")
+        enc_note = ("File is not valid UTF-8 or GBK; undecodable bytes are shown as U+FFFD and "
+                    "edit will refuse this file.")
+    else:
+        text, enc, bom = decoded
+        if enc != "utf-8" or bom:
+            enc_note = f"File encoding: {_encoding_label(enc, bom)} (edit/write keep it)."
     lines = text.splitlines()
     total = len(lines)
     if total == 0:
@@ -172,6 +282,8 @@ def tool_read(args: dict) -> list:
         notes.append(f"Showing lines {offset}-{end} of {total}. Use offset={end + 1} to continue.")
     if long_lines:
         notes.append(f"{long_lines} long line(s) were truncated to {MAX_LINE_CHARS} chars.")
+    if enc_note:
+        notes.append(enc_note)
     if notes:
         result += "\n\n[" + " ".join(notes) + "]"
     return [{"type": "text", "text": result}]
@@ -184,15 +296,19 @@ def tool_write(args: dict) -> list:
         raise ToolError("content (string) is required")
     if os.path.isdir(path):
         raise ToolError(f"{path} is a directory")
-    parent = os.path.dirname(path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
     existed = os.path.exists(path)
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    n = len(content.encode("utf-8"))
+    enc, bom = "utf-8", b""
+    if existed and os.path.isfile(path):
+        with open(path, "rb") as f:
+            decoded = _decode_text(f.read())
+        if decoded is not None:          # 覆盖已有文件时沿用它的编码和 BOM
+            enc, bom = decoded[1], decoded[2]
+    data = _encode_text(content, enc, bom, path)
+    _atomic_write(path, data)
+    n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
     verb = "Overwrote" if existed else "Created"
-    return [{"type": "text", "text": f"{verb} {path} ({n} bytes, {content.count(chr(10)) + (1 if content and not content.endswith(chr(10)) else 0)} lines)"}]
+    note = "" if (enc == "utf-8" and not bom) else f", kept encoding {_encoding_label(enc, bom)}"
+    return [{"type": "text", "text": f"{verb} {path} ({len(data)} bytes, {n_lines} lines{note})"}]
 
 
 def tool_edit(args: dict) -> list:
@@ -206,8 +322,15 @@ def tool_edit(args: dict) -> list:
     if not os.path.isfile(path):
         raise ToolError(f"File not found: {path}")
 
-    with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
-        content = f.read()
+    with open(path, "rb") as f:
+        raw = f.read()
+    decoded = _decode_text(raw)
+    if decoded is None:
+        raise ToolError(
+            f"{path} is not valid UTF-8, UTF-16 or GBK/GB18030 text, so edit refused it to avoid "
+            f"corrupting the file. Check the encoding with bash (`file -I {os.path.basename(path)}`), "
+            f"convert it with iconv, or change it with a script that handles the encoding.")
+    content, enc, bom = decoded
 
     # 文件是 CRLF 而模型给的是 LF 时，自动对齐换行符
     if "\r\n" in content and "\r\n" not in old and "\n" in old:
@@ -234,8 +357,7 @@ def tool_edit(args: dict) -> list:
         raise ToolError("oldText and newText are identical; nothing to change.")
 
     updated = content.replace(old, new, 1)
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(updated)
+    _atomic_write(path, _encode_text(updated, enc, bom, path))
 
     # 生成 diff，方便模型和用户确认改动
     line_no = content[: content.index(old)].count("\n") + 1
@@ -245,7 +367,8 @@ def tool_edit(args: dict) -> list:
         n=3, lineterm=""))
     if len(diff) > 200:
         diff = diff[:200] + [f"... ({len(diff) - 200} more diff lines)"]
-    text = f"Edited {path} (change starts at line {line_no}).\n" + "\n".join(diff)
+    enc_note = "" if (enc == "utf-8" and not bom) else f" Kept encoding {_encoding_label(enc, bom)}."
+    text = f"Edited {path} (change starts at line {line_no}).{enc_note}\n" + "\n".join(diff)
     return [{"type": "text", "text": _clip_bytes(text, MAX_OUTPUT_BYTES)}]
 
 
@@ -263,6 +386,51 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+def _cleanup_logs() -> None:
+    """删除 LOG_DIR 里超过 LOG_MAX_AGE 的 bash 输出日志。"""
+    try:
+        cutoff = time.time() - LOG_MAX_AGE
+        for name in os.listdir(LOG_DIR):
+            p = os.path.join(LOG_DIR, name)
+            if name.startswith("bash-") and os.path.getmtime(p) < cutoff:
+                os.unlink(p)
+    except OSError:
+        pass
+
+
+def _read_log_tail(path: str):
+    """返回 (保留的尾部文本, 总行数, 是否截断)。不把整个日志读进内存。"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        if size <= MAX_OUTPUT_BYTES:
+            data = f.read()
+            total = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            if total <= BASH_MAX_LINES:
+                return data.decode("utf-8", errors="replace"), total, False
+            tail, partial_first = data, False
+        else:
+            total, last = 0, b""
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                total += chunk.count(b"\n")
+                last = chunk[-1:]
+            if last and last != b"\n":
+                total += 1
+            f.seek(size - MAX_OUTPUT_BYTES)
+            tail, partial_first = f.read(MAX_OUTPUT_BYTES), True
+    lines = tail.split(b"\n")
+    if lines and lines[-1] == b"":
+        lines.pop()
+    if partial_first and len(lines) > 1:
+        lines = lines[1:]                 # 第一行多半是从中间截断的半行
+    kept = b"\n".join(lines[-BASH_MAX_LINES:])
+    if len(kept) > MAX_OUTPUT_BYTES:
+        kept = kept[-MAX_OUTPUT_BYTES:]
+    return kept.decode("utf-8", errors="replace").lstrip("\ufffd"), total, True
+
+
 def tool_bash(args: dict, request_id=None) -> tuple:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -273,54 +441,55 @@ def tool_bash(args: dict, request_id=None) -> tuple:
     else:
         timeout = float(timeout)
 
-    proc = subprocess.Popen(
-        [CFG.shell, "-c", command],
-        cwd=CFG.root,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,      # 独立进程组，超时/取消时整组杀掉
-        env=os.environ.copy(),
-    )
+    # 输出直接写到日志文件而不是管道：
+    # 1) shell 退出就返回，不会被仍在运行的后台进程（cmd &）卡住；
+    # 2) 输出再大也不占内存，只读尾部返回给模型。
+    os.makedirs(LOG_DIR, exist_ok=True)
+    fd, log_path = tempfile.mkstemp(prefix="bash-", suffix=".log", dir=LOG_DIR)
+    try:
+        proc = subprocess.Popen(
+            [CFG.shell, "-c", command],
+            cwd=CFG.root,
+            stdin=subprocess.DEVNULL,
+            stdout=fd,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,      # 独立进程组，超时/取消时整组杀掉
+            env=os.environ.copy(),
+        )
+    except OSError as e:
+        os.close(fd)
+        os.unlink(log_path)
+        raise ToolError(f"Failed to start {CFG.shell}: {e}")
+    os.close(fd)
     if request_id is not None:
         with _running_lock:
             _running[request_id] = proc
 
     timed_out = False
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         _kill_tree(proc)
-        out, _ = proc.communicate()
+        proc.wait()
     finally:
         if request_id is not None:
             with _running_lock:
                 _running.pop(request_id, None)
 
-    text = (out or b"").decode("utf-8", errors="replace")
-    lines = text.splitlines()
-    full_path = None
-    truncated = False
-    if len(lines) > BASH_MAX_LINES or len(text.encode("utf-8")) > MAX_OUTPUT_BYTES:
-        # 和 Pi 一样：保留尾部，完整输出写到临时文件，模型需要时可以再 read
-        fd, full_path = tempfile.mkstemp(prefix="pi-bash-", suffix=".log")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        tail = lines[-BASH_MAX_LINES:]
-        kept = "\n".join(tail)
-        b = kept.encode("utf-8")
-        if len(b) > MAX_OUTPUT_BYTES:
-            kept = b[-MAX_OUTPUT_BYTES:].decode("utf-8", errors="ignore")
-        text = kept
-        truncated = True
+    text, total_lines, truncated = _read_log_tail(log_path)
+    if not truncated:
+        try:
+            os.unlink(log_path)
+        except OSError:
+            pass
 
     if not text.strip():
         text = "(no output)"
     notes = []
     if truncated:
-        notes.append(f"Output truncated to the last part ({len(lines)} lines total). "
-                     f"Full output saved to {full_path}")
+        notes.append(f"Output truncated to the last part ({total_lines} lines total). "
+                     f"Full output saved to {log_path}")
     if timed_out:
         notes.append(f"Command timed out after {timeout:g}s and was killed.")
     elif proc.returncode not in (0, None):
@@ -356,7 +525,8 @@ TOOLS = [
         "name": "write",
         "description": (
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
-            "Automatically creates parent directories. Use only for new files or complete rewrites."),
+            "Automatically creates parent directories. Use only for new files or complete rewrites. "
+            "New files are UTF-8; overwriting keeps the existing file's encoding."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -388,6 +558,7 @@ TOOLS = [
         "description": (
             "Execute a bash command in the project root directory. Returns combined stdout and stderr "
             "(tail-truncated to 2000 lines / 50KB; full output saved to a temp file). "
+            "Returns when the shell exits; background jobs (cmd &) keep running. "
             "Optionally provide a timeout in seconds."),
         "inputSchema": {
             "type": "object",
@@ -500,7 +671,7 @@ def handle(msg: dict) -> None:
 
 def serve() -> None:
     log(f"starting v{SERVER_VERSION}; root={CFG.root}; restrict={CFG.restrict}; "
-        f"bash_timeout={CFG.bash_timeout}")
+        f"bash_timeout={CFG.bash_timeout}; LANG={os.environ.get('LANG', '')}")
     stdin = sys.stdin.buffer
     while True:
         line = stdin.readline()
@@ -532,16 +703,25 @@ def serve() -> None:
 # --------------------------------------------------------------------------- #
 def selftest() -> int:
     tmp = tempfile.mkdtemp(prefix="pi-mcp-test-")
-    CFG.root = tmp
+    CFG.root = os.path.realpath(tmp)
     ok = True
 
-    def check(label, res, expect_error=False):
+    def check(label, res, expect_error=False, extra=True, detail=""):
         nonlocal ok
-        good = bool(res.get("isError")) == expect_error
+        good = bool(res.get("isError")) == expect_error and bool(extra)
         ok &= good
-        first = res["content"][0].get("text", "")[:160].replace("\n", " | ")
+        first = detail or res["content"][0].get("text", "")[:160].replace("\n", " | ")
         print(f"[{'PASS' if good else 'FAIL'}] {label}: {first}")
 
+    def raw(name):
+        with open(os.path.join(CFG.root, name), "rb") as f:
+            return f.read()
+
+    def put(name, data):
+        with open(os.path.join(CFG.root, name), "wb") as f:
+            f.write(data)
+
+    # 基本功能
     check("write", call_tool("write", {"path": "src/hello.py", "content": "def hi():\n    return 'hi'\n\nprint(hi())\n"}))
     check("read", call_tool("read", {"path": "src/hello.py"}))
     check("read offset", call_tool("read", {"path": "src/hello.py", "offset": 4, "limit": 1}))
@@ -549,10 +729,65 @@ def selftest() -> int:
     check("edit not found", call_tool("edit", {"path": "src/hello.py", "oldText": "return 'nope'", "newText": "x"}), True)
     call_tool("write", {"path": "dup.txt", "content": "a\na\n"})
     check("edit ambiguous", call_tool("edit", {"path": "dup.txt", "oldText": "a", "newText": "b"}), True)
-    check("bash", call_tool("bash", {"command": "python3 src/hello.py && ls src"}))
+
+    # 编码保护
+    put("gbk.c", "// 车辆控制模块\nint speed = 0;\n".encode("gbk"))
+    r = call_tool("read", {"path": "gbk.c"})
+    check("read GBK", r, extra="车辆控制模块" in r["content"][0]["text"])
+    r = call_tool("edit", {"path": "gbk.c", "oldText": "int speed = 0;", "newText": "int speed = 1; // 车速"})
+    check("edit GBK keeps encoding", r,
+          extra=raw("gbk.c") == "// 车辆控制模块\nint speed = 1; // 车速\n".encode("gbk"))
+    r = call_tool("edit", {"path": "gbk.c", "oldText": "int speed = 1;", "newText": "int speed = 2; // \U0001F697"})
+    check("edit GBK keeps bytes on fallback", r, extra=raw("gbk.c").decode("gb18030").count("\U0001F697") == 1)
+    r = call_tool("write", {"path": "gbk.c", "content": "// 重写\n"})
+    check("write keeps GBK", r, extra=raw("gbk.c") == "// 重写\n".encode("gbk"))
+    put("bom.txt", codecs.BOM_UTF8 + "名称,值\r\na,1\r\n".encode("utf-8"))
+    r = call_tool("edit", {"path": "bom.txt", "oldText": "a,1\n", "newText": "a,2\n"})
+    check("edit keeps BOM + CRLF", r, extra=raw("bom.txt") == codecs.BOM_UTF8 + "名称,值\r\na,2\r\n".encode("utf-8"))
+    put("u16.txt", codecs.BOM_UTF16_LE + "版本 1\n".encode("utf-16-le"))
+    r = call_tool("edit", {"path": "u16.txt", "oldText": "版本 1", "newText": "版本 2"})
+    check("edit UTF-16", r, extra=raw("u16.txt") == codecs.BOM_UTF16_LE + "版本 2\n".encode("utf-16-le"))
+    put("latin1.txt", b"caf\xe9\nx = 1\n")
+    r = call_tool("edit", {"path": "latin1.txt", "oldText": "x = 1", "newText": "x = 2"})
+    check("edit refuses undecodable", r, True, extra=raw("latin1.txt") == b"caf\xe9\nx = 1\n")
+
+    # 原子写入保留权限
+    os.chmod(os.path.join(CFG.root, "src/hello.py"), 0o755)
+    call_tool("write", {"path": "src/hello.py", "content": "print('x')\n"})
+    mode = stat.S_IMODE(os.stat(os.path.join(CFG.root, "src/hello.py")).st_mode)
+    check("write keeps file mode", {"isError": False, "content": [{}]}, extra=mode == 0o755, detail=oct(mode))
+
+    # bash
+    check("bash", call_tool("bash", {"command": "python3 -c 'print(1+1)' && ls src"}))
     check("bash exit code", call_tool("bash", {"command": "exit 3"}), True)
     check("bash timeout", call_tool("bash", {"command": "sleep 5", "timeout": 1}), True)
-    check("bash big output", call_tool("bash", {"command": "seq 1 5000"}))
+    t0 = time.time()
+    r = call_tool("bash", {"command": "sleep 20 & echo started", "timeout": 10})
+    took = time.time() - t0
+    check("bash background job returns", r, extra=took < 3 and "started" in r["content"][0]["text"],
+          detail=f"{took:.2f}s")
+    r = call_tool("bash", {"command": "seq 1 5000"})
+    txt = r["content"][0]["text"]
+    saved = txt.rsplit("Full output saved to ", 1)[-1].rstrip("]") if "Full output saved to " in txt else ""
+    full_ok = bool(saved) and os.path.isfile(saved) and raw(saved).count(b"\n") == 5000
+    check("bash big output", r, extra=full_ok and "5000 lines total" in txt and txt.startswith("3001"))
+    if saved and os.path.isfile(saved):
+        os.unlink(saved)
+    r = call_tool("bash", {"command": "head -c 3000000 /dev/zero | tr '\\0' 'a' | fold -w 100"})
+    txt = r["content"][0]["text"]
+    saved = txt.rsplit("Full output saved to ", 1)[-1].rstrip("]") if "Full output saved to " in txt else ""
+    check("bash huge output", r, extra="30000 lines total" in txt and len(txt.encode()) <= MAX_OUTPUT_BYTES + 300)
+    if saved and os.path.isfile(saved):
+        os.unlink(saved)
+    r = call_tool("bash", {"command": "printf '车辆' | wc -m"})
+    check("bash UTF-8 locale", r, extra=r["content"][0]["text"].strip() == "2",
+          detail=f"wc -m 车辆 = {r['content'][0]['text'].strip()}, LANG={os.environ.get('LANG', '')}")
+
+    # restrict
+    CFG.restrict = True
+    check("restrict blocks outside root", call_tool("read", {"path": "/etc/hosts"}), True)
+    CFG.restrict = False
+
     print("\nALL PASS" if ok else "\nSOME TESTS FAILED")
     return 0 if ok else 1
 
@@ -575,7 +810,8 @@ def main() -> None:
     CFG.restrict = a.restrict
     CFG.bash_timeout = a.bash_timeout if a.bash_timeout and a.bash_timeout > 0 else None
     CFG.shell = a.shell
-    _augment_path()
+    _prepare_env()
+    _cleanup_logs()
 
     if a.selftest:
         sys.exit(selftest())

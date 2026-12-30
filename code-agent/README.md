@@ -92,9 +92,17 @@ python3 pi_tools_mcp.py --selftest
 | `--bash-timeout` | `PI_MCP_BASH_TIMEOUT` | 300 | bash 默认超时秒数，`0` 表示不限时（和 Pi 原版一样） |
 | `--shell` | `PI_MCP_SHELL` | `/bin/bash` | 执行命令用的 shell |
 
-命令行参数优先于环境变量。启动时会自动把 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等目录补进 PATH，避免从 GUI 拉起时找不到 brew/npm/uv。
+命令行参数优先于环境变量。启动时会自动把 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等目录补进 PATH，避免从 GUI 拉起时找不到 brew/npm/uv；如果没有任何 `LANG`/`LC_*` 变量，会补上 UTF-8 locale。
 
-## 5. 推荐搭配的 Quick 智能体指令
+## 5. 行为说明
+
+- **文件编码**：read/edit/write 支持 UTF-8、带 BOM 的 UTF-8、UTF-16（带 BOM）和 GBK/GB18030。edit 和覆盖写入会**保持文件原来的编码、BOM 和换行风格（CRLF/LF）**；只有能无损往返的解码才会被采用，所以没改动的部分一个字节都不会变。无法识别编码的文件，edit 会直接拒绝并提示用 `iconv` 转换，不会写坏文件；新内容里有原编码表示不了的字符（比如往 GBK 文件里写 emoji）时也会拒绝写入。新建文件一律是 UTF-8。
+- **原子写入**：write/edit 先写同目录的临时文件再替换，中途失败不会留下半个文件；保留原文件权限，路径是符号链接时写入链接指向的文件。
+- **后台进程**：bash 在 shell 退出时就返回，`cmd &` 启动的后台进程会继续运行，不会让调用卡到超时。开发服务器这类需要反复看输出的进程，还是建议用 tmux。
+- **大输出**：命令输出直接写到日志文件，不占内存；超过 2000 行或 50KB 时只把尾部返回给模型，完整输出保留在 `$TMPDIR/pi-tools-mcp/`，服务启动时会清理超过 1 天的旧日志。
+- **取消**：客户端取消调用时，整个进程组会被结束。
+
+## 6. 推荐搭配的 Quick 智能体指令
 
 可以在 Quick 里建一个 "Pi Coder" 智能体，挂上这个连接器，指令参考（借鉴 Pi 的系统提示词）：
 
@@ -108,10 +116,20 @@ python3 pi_tools_mcp.py --selftest
 - 每次改完运行测试或构建来验证；最后用纯文本简洁总结改了什么。
 ```
 
-## 6. 安全提示
+## 7. 安全提示
 
 和 Pi 一样默认**完全放权（YOLO）**：智能体可以读写任意文件、执行任意命令，权限等同你的用户账号。建议：
 
 - `--root` 只指向具体项目目录，并加上 `--restrict`（或 `PI_MCP_RESTRICT=1`）；
 - 重要项目先 `git commit`，有问题随时 `git diff` / `git checkout` 回滚；
 - 不受信任的代码库放在容器或虚拟机里运行。
+
+## 更新记录
+
+- **0.2.0**
+  - edit/write 保持文件原编码（GBK/GB18030、UTF-8 BOM、UTF-16），无法无损解码的文件拒绝编辑，修复 GBK 文件被 edit 写坏的问题
+  - write/edit 改为原子写入，保留文件权限
+  - bash 输出改为写日志文件：后台进程不再让调用卡到超时，大输出不再全部读进内存；自动清理旧日志
+  - 没有 locale 环境变量时补上 UTF-8 locale
+  - 自检从 10 项扩充到 22 项
+- **0.1.0** 初始版本
