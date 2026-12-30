@@ -95,6 +95,9 @@ python3 pi_tools_mcp.py --selftest
 | `--audit-log` | `PI_MCP_AUDIT_LOG` | `~/.pi-tools-mcp/audit.log` | write/edit/bash 的审计日志，`0` 关闭 |
 | `--shutdown-grace` | `PI_MCP_SHUTDOWN_GRACE` | 30 | 客户端断开或收到 SIGTERM 后，等待正在执行的调用完成的秒数，超时后结束剩下的命令 |
 | `--no-check` | `PI_MCP_CHECK=0` | 开启 | 关闭 write/edit 后的自动检查 |
+| `--http HOST:PORT` | `PI_MCP_HTTP` | 不设（stdio） | 以 Streamable HTTP 提供远程 MCP，地址 `http://HOST:PORT/mcp`，健康检查 `/healthz` |
+| `--token-file` | `PI_MCP_TOKEN` / `PI_MCP_TOKEN_FILE` | 无 | HTTP 模式的访问令牌（`Authorization: Bearer` 或 `X-API-Key`）。监听非本机地址时必须设置，至少 24 个字符 |
+| `--allowed-origin` | `PI_MCP_ALLOWED_ORIGINS` | 无 | 允许的浏览器 Origin；带了其他 Origin 的请求一律拒绝（防 DNS 重绑定） |
 | `--no-rules` | `PI_MCP_RULES=0` | 开启 | 不自动附带 AGENTS.md / CLAUDE.md 等项目规矩文件 |
 | `--rules-ttl` | `PI_MCP_RULES_TTL` | 1800 | 同一个规矩文件多少秒后再附带一次（服务进程会跨多次对话） |
 
@@ -121,11 +124,20 @@ python3 pi_tools_mcp.py --selftest
 - **断开不丢调用**：Quick 重启连接器（关闭 stdin 或发 SIGTERM）时，服务会先等正在执行的命令和写入完成，最多 `--shutdown-grace` 秒，不会把执行到一半的操作直接丢掉。
 - **审计日志**：每一次 write/edit/bash 都记一行 JSON：时间、路径或命令、工作目录、退出码、耗时、是否成功；被拒绝的操作也会记录。**不记录文件内容**，报错只记第一行（edit 报错里"最相近的行"含文件内容，不写入）。超过 5MB 轮转为 `audit.log.1`。
 
-## 6. 测试任务集
+## 6. 远程模式（云端开发机）
+
+`--http` 让 code-agent 以 Streamable HTTP 提供远程 MCP，可以部署到云端，让 Quick Coder 不依赖你的 Mac 在线。[`cloud/`](cloud/) 里有 Dockerfile、Caddy（HTTPS）配置、EC2 的 CloudFormation 模板和一键部署脚本，详见 [cloud/README.md](cloud/README.md)。
+
+```bash
+openssl rand -hex 32 > ~/.code-agent-token
+python3 pi_tools_mcp.py --root ~/Projects --restrict --http 127.0.0.1:8080 --token-file ~/.code-agent-token
+```
+
+## 7. 测试任务集
 
 [`bench/`](bench/) 里有 6 个固定的编程任务（修 bug、加功能、跨文件重命名、改 GBK 老文件、遵守 AGENTS.md、根据报错定位），每个都有模型看不到的检查脚本。每次改进前后各跑一遍，比较通过率、调用次数和耗时，详见 [bench/README.md](bench/README.md)。
 
-## 7. 推荐搭配的 Quick 智能体指令
+## 8. 推荐搭配的 Quick 智能体指令
 
 可以在 Quick 里建一个 "Quick Coder" 智能体，挂上这个连接器，指令参考（借鉴 Pi 的系统提示词）：
 
@@ -141,7 +153,7 @@ python3 pi_tools_mcp.py --selftest
 - 每次改完运行测试或构建来验证；最后用纯文本简洁总结改了什么。
 ```
 
-## 8. 安全提示
+## 9. 安全提示
 
 和 Pi 一样默认**完全放权（YOLO）**：智能体可以读写任意文件、执行任意命令，权限等同你的用户账号。建议：
 
@@ -151,6 +163,11 @@ python3 pi_tools_mcp.py --selftest
 
 ## 更新记录
 
+- **0.6.0**
+  - 新增 Streamable HTTP 远程模式（`--http`）：Bearer/X-API-Key 令牌认证、Mcp-Session-Id 会话、批量请求、取消、Origin 校验、`/healthz`；没有令牌时拒绝监听公网地址
+  - 新增 [`cloud/`](cloud/)：Docker 镜像、Caddy HTTPS、EC2 CloudFormation 模板、`deploy.sh`
+  - 用官方 MCP Python SDK 客户端验证（直连和经 Caddy HTTPS）
+  - 自检扩充到 80 项
 - **0.5.0**
   - 新增 `search` 工具：rg → git grep → Python 三级后端，遵守 `.gitignore`，跳过依赖和构建目录，结果带行号
   - write/edit 后自动检查语法（Python、ruff、JSON、TOML、YAML、XML、JS、Shell 等），问题附在结果里

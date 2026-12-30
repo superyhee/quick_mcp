@@ -1,0 +1,274 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  code-agent cloud devbox (prototype): one EC2 instance running the code-agent MCP server in Docker behind Caddy (HTTPS),
+  with a persistent EBS workspace. Reached by AWS Quick as a remote MCP connector.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: Graviton (arm64) instance type. t4g.medium = 2 vCPU / 4 GiB.
+  VolumeSizeGiB:
+    Type: Number
+    Default: 40
+    MinValue: 20
+    Description: Root EBS volume (workspace, Docker images, caches). Retained when the instance is terminated.
+  ArtifactBucket:
+    Type: String
+    Description: S3 bucket holding the build context uploaded by deploy.sh.
+  ArtifactPrefix:
+    Type: String
+    Default: code-agent
+    Description: S3 key prefix of the build context.
+  TokenParameterName:
+    Type: String
+    Default: /code-agent/token
+    Description: SSM SecureString parameter holding the MCP access token (created by deploy.sh).
+  GitHubTokenParameterName:
+    Type: String
+    Default: ""
+    Description: Optional SSM SecureString parameter holding a fine-grained GitHub token (exported to the sandbox as GH_TOKEN).
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Optional DNS name pointing at the Elastic IP. Empty = use <ip-with-dashes>.sslip.io (prototype only).
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may reach ports 80/443. Port 80 is needed for Let's Encrypt HTTP-01 validation.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+
+Conditions:
+  HasGitHubToken:
+    Fn::Not:
+      - Fn::Equals: [{ Ref: GitHubTokenParameterName }, ""]
+  HasDomain:
+    Fn::Not:
+      - Fn::Equals: [{ Ref: DomainName }, ""]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: code-agent-runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}/${ArtifactPrefix}/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:s3:::${ArtifactBucket}
+              - Effect: Allow
+                Action: ssm:GetParameter
+                Resource:
+                  - Fn::Sub: arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${TokenParameterName}
+                  - Fn::If:
+                      - HasGitHubToken
+                      - Fn::Sub: arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GitHubTokenParameterName}
+                      - Ref: AWS::NoValue
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService:
+                      Fn::Sub: ssm.${AWS::Region}.amazonaws.com
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [{ Ref: Role }]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: code-agent devbox - HTTPS (and HTTP for ACME). No SSH; use SSM Session Manager.
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: { Ref: AllowedCidr } }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: { Ref: AllowedCidr } }
+
+  ElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: { Ref: LatestAmiId }
+      InstanceType: { Ref: InstanceType }
+      IamInstanceProfile: { Ref: InstanceProfile }
+      SecurityGroupIds: [{ "Fn::GetAtt": [SecurityGroup, GroupId] }]
+      LaunchTemplate:
+        LaunchTemplateId: { Ref: LaunchTemplate }
+        Version: { "Fn::GetAtt": [LaunchTemplate, LatestVersionNumber] }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: { Ref: VolumeSizeGiB }
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: false
+      Tags:
+        - { Key: Name, Value: code-agent-devbox }
+      UserData:
+        Fn::Base64:
+          Fn::Sub:
+            - |
+              #!/bin/bash
+              set -euxo pipefail
+              exec > >(tee -a /var/log/code-agent-bootstrap.log) 2>&1
+
+              cat > /etc/code-agent.env <<'EOF'
+              REGION=${AWS::Region}
+              ARTIFACT_URI=s3://${ArtifactBucket}/${ArtifactPrefix}
+              TOKEN_PARAM=${TokenParameterName}
+              GH_TOKEN_PARAM=${GitHubTokenParameterName}
+              DOMAIN=${Domain}
+              EOF
+
+              dnf install -y docker
+              systemctl enable --now docker
+              mkdir -p /srv/code-agent/workspace /srv/code-agent/home /srv/code-agent/secrets /srv/code-agent/build
+              chown 1000:1000 /srv/code-agent/workspace /srv/code-agent/home
+              chmod 700 /srv/code-agent/secrets
+
+              # 每次启动服务前重新读取令牌，轮换令牌只需更新 SSM 参数后重启服务
+              cat > /usr/local/bin/code-agent-secrets <<'EOF'
+              #!/bin/bash
+              set -euo pipefail
+              source /etc/code-agent.env
+              umask 077
+              aws ssm get-parameter --region "$REGION" --name "$TOKEN_PARAM" --with-decryption \
+                --query Parameter.Value --output text > /srv/code-agent/secrets/token.tmp
+              mv /srv/code-agent/secrets/token.tmp /srv/code-agent/secrets/token
+              : > /srv/code-agent/secrets/env
+              if [ -n "$GH_TOKEN_PARAM" ]; then
+                printf 'GH_TOKEN=%s\n' "$(aws ssm get-parameter --region "$REGION" --name "$GH_TOKEN_PARAM" \
+                  --with-decryption --query Parameter.Value --output text)" > /srv/code-agent/secrets/env
+              fi
+              chown 1000:1000 /srv/code-agent/secrets/token /srv/code-agent/secrets/env
+              EOF
+
+              # 拉取最新构建内容并重建镜像（deploy.sh update 会远程调用它）
+              cat > /usr/local/bin/code-agent-update <<'EOF'
+              #!/bin/bash
+              set -euo pipefail
+              source /etc/code-agent.env
+              aws s3 sync --region "$REGION" --delete "$ARTIFACT_URI/" /srv/code-agent/build/
+              docker build -t code-agent:local -f /srv/code-agent/build/cloud/Dockerfile /srv/code-agent/build
+              cp /srv/code-agent/build/cloud/Caddyfile /srv/code-agent/Caddyfile
+              systemctl restart code-agent caddy
+              EOF
+              chmod 755 /usr/local/bin/code-agent-secrets /usr/local/bin/code-agent-update
+
+              docker network inspect codeagent >/dev/null 2>&1 || docker network create codeagent
+
+              cat > /etc/systemd/system/code-agent.service <<'EOF'
+              [Unit]
+              Description=code-agent MCP server (Streamable HTTP)
+              After=docker.service
+              Requires=docker.service
+
+              [Service]
+              Restart=always
+              RestartSec=5
+              TimeoutStopSec=45
+              ExecStartPre=/usr/local/bin/code-agent-secrets
+              ExecStartPre=-/usr/bin/docker rm -f code-agent
+              ExecStart=/usr/bin/docker run --rm --name code-agent --network codeagent \
+                --memory 3g --pids-limit 1024 --security-opt no-new-privileges \
+                -v /srv/code-agent/workspace:/workspace -v /srv/code-agent/home:/home/coder \
+                -v /srv/code-agent/secrets/token:/run/secrets/code-agent-token:ro \
+                --env-file /srv/code-agent/secrets/env \
+                -e PI_MCP_SHUTDOWN_GRACE=30 \
+                code-agent:local
+              ExecStop=/usr/bin/docker stop -t 40 code-agent
+
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+
+              cat > /etc/systemd/system/caddy.service <<'EOF'
+              [Unit]
+              Description=Caddy HTTPS reverse proxy for code-agent
+              After=docker.service code-agent.service
+              Requires=docker.service
+
+              [Service]
+              Restart=always
+              RestartSec=5
+              EnvironmentFile=/etc/code-agent.env
+              ExecStartPre=-/usr/bin/docker rm -f caddy
+              ExecStart=/usr/bin/docker run --rm --name caddy --network codeagent -p 80:80 -p 443:443 \
+                -e DOMAIN=${!DOMAIN} \
+                -v /srv/code-agent/Caddyfile:/etc/caddy/Caddyfile:ro \
+                -v caddy-data:/data -v caddy-config:/config \
+                caddy:2
+              ExecStop=/usr/bin/docker stop caddy
+
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+
+              systemctl daemon-reload
+              systemctl enable code-agent caddy
+              /usr/local/bin/code-agent-update
+            - Domain:
+                Fn::If:
+                  - HasDomain
+                  - Ref: DomainName
+                  - Fn::Join:
+                      - ""
+                      - - Fn::Join: ["-", { "Fn::Split": [".", { Ref: ElasticIp }] }]
+                        - .sslip.io
+
+  EipAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: { "Fn::GetAtt": [ElasticIp, AllocationId] }
+      InstanceId: { Ref: Instance }
+
+Outputs:
+  McpUrl:
+    Description: Remote MCP endpoint for AWS Quick
+    Value:
+      Fn::Sub:
+        - https://${Host}/mcp
+        - Host:
+            Fn::If:
+              - HasDomain
+              - Ref: DomainName
+              - Fn::Join:
+                  - ""
+                  - - Fn::Join: ["-", { "Fn::Split": [".", { Ref: ElasticIp }] }]
+                    - .sslip.io
+  InstanceId:
+    Value: { Ref: Instance }
+  PublicIp:
+    Value: { Ref: ElasticIp }
+  TokenParameter:
+    Value: { Ref: TokenParameterName }

@@ -1,0 +1,24 @@
+# Caddy：自动申请 Let's Encrypt 证书，把 HTTPS 转发给 code-agent 容器
+# DOMAIN 由 systemd 单元传入，默认是 <公网IP>.sslip.io
+{$DOMAIN} {
+	encode gzip
+
+	handle /mcp* {
+		reverse_proxy code-agent:8080 {
+			flush_interval -1
+		}
+	}
+
+	handle /healthz {
+		reverse_proxy code-agent:8080
+	}
+
+	handle {
+		respond "not found" 404
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}

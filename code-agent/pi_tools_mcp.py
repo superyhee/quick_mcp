@@ -8,6 +8,7 @@ pi-tools-mcp — 一个零依赖的本地 MCP 服务器（stdio 传输），
     python3 pi_tools_mcp.py --root /path/to/project --restrict # 限制只能访问 root 内的文件
     python3 pi_tools_mcp.py --root /path/a --root /path/b      # 多个项目目录，第一个是主目录
     python3 pi_tools_mcp.py --selftest                         # 本地自检
+    python3 pi_tools_mcp.py --root /srv/ws --http 0.0.0.0:8080 --token-file /run/token  # 远程 MCP（Streamable HTTP）
 
 环境变量（与命令行参数等价，参数优先）:
     PI_MCP_ROOT                 项目根目录，多个用 ":" 分隔；第一个是主目录（相对路径和 bash 默认 cwd 基于它），默认当前目录
@@ -16,6 +17,8 @@ pi-tools-mcp — 一个零依赖的本地 MCP 服务器（stdio 传输），
     PI_MCP_SHELL=/bin/bash      执行命令用的 shell
     PI_MCP_AUDIT_LOG            write/edit/bash 审计日志，默认 ~/.pi-tools-mcp/audit.log；设为 0 关闭
     PI_MCP_SHUTDOWN_GRACE=30    客户端断开或收到 SIGTERM 后，等待正在执行的调用完成的秒数
+    PI_MCP_HTTP=HOST:PORT       以 Streamable HTTP 方式提供远程 MCP（不设则用 stdio）
+    PI_MCP_TOKEN                HTTP 模式的访问令牌（Authorization: Bearer <token> 或 X-API-Key）；也可用 --token-file
 
 只依赖 Python 3.8+ 标准库。
 """
@@ -27,6 +30,8 @@ import base64
 import codecs
 import difflib
 import fnmatch
+import hmac
+import http.server
 import json
 import os
 import re
@@ -39,9 +44,10 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -103,6 +109,10 @@ class Config:
     rules = True                # 自动附带项目规矩文件
     rules_ttl = 1800.0          # 同一个规矩文件多久后再附带一次（服务进程可能跨多次对话）
     global_rules = os.path.join("~", ".pi-tools-mcp", "AGENTS.md")
+    http = ""                   # "HOST:PORT"；为空表示 stdio
+    http_path = "/mcp"
+    token = ""
+    allowed_origins: list = []
     bash_timeout: float | None = 300.0
     shell = "/bin/bash"
 
@@ -1318,6 +1328,21 @@ def reply(req_id, result=None, error=None) -> None:
     send(msg)
 
 
+def _initialize_result(params: dict) -> dict:
+    client_ver = params.get("protocolVersion")
+    ver = client_ver if client_ver in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+    return {
+        "protocolVersion": ver,
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+        "instructions": SERVER_INSTRUCTIONS + _roots_text(),
+    }
+
+
+_SIMPLE_RESULTS = {"ping": {}, "resources/list": {"resources": []},
+                   "resources/templates/list": {"resourceTemplates": []}, "prompts/list": {"prompts": []}}
+
+
 def handle(msg: dict) -> None:
     method = msg.get("method")
     req_id = msg.get("id")
@@ -1327,14 +1352,7 @@ def handle(msg: dict) -> None:
         return
 
     if method == "initialize":
-        client_ver = params.get("protocolVersion")
-        ver = client_ver if client_ver in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
-        reply(req_id, {
-            "protocolVersion": ver,
-            "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": SERVER_INSTRUCTIONS + _roots_text(),
-        })
+        reply(req_id, _initialize_result(params))
     elif method in ("notifications/initialized", "initialized"):
         log(f"client initialized; root={CFG.root} restrict={CFG.restrict}")
     elif method == "ping":
@@ -1445,6 +1463,207 @@ def _serve_loop() -> None:
             log(traceback.format_exc())
             if isinstance(msg, dict) and msg.get("id") is not None:
                 reply(msg["id"], error={"code": -32603, "message": str(e)})
+
+
+# --------------------------------------------------------------------------- #
+# Streamable HTTP 传输（远程 MCP）：POST 发 JSON-RPC，直接返回 JSON；不提供 SSE 推送
+# --------------------------------------------------------------------------- #
+HTTP_MAX_BODY = 20 * 1024 * 1024
+HTTP_SESSION_TTL = 7 * 24 * 3600
+_http_sessions: dict = {}         # Mcp-Session-Id -> 最近一次使用时间
+_http_lock = threading.Lock()
+
+
+def _http_session_new() -> str:
+    sid = uuid.uuid4().hex
+    now = time.time()
+    with _http_lock:
+        for k in [k for k, t in _http_sessions.items() if now - t > HTTP_SESSION_TTL]:
+            del _http_sessions[k]
+        _http_sessions[sid] = now
+    return sid
+
+
+def _http_session_touch(sid: str) -> bool:
+    with _http_lock:
+        if sid not in _http_sessions:
+            return False
+        _http_sessions[sid] = time.time()
+        return True
+
+
+def _http_dispatch(msg, sid: str):
+    """处理一条 JSON-RPC 消息，返回响应对象；通知、已取消的请求返回 None"""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    method, req_id, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method is None:                       # 客户端发来的 response
+        return None
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    if method == "initialize":
+        return ok(_initialize_result(params))
+    if method in _SIMPLE_RESULTS:
+        return ok(_SIMPLE_RESULTS[method]) if req_id is not None else None
+    if method == "tools/list":
+        return ok({"tools": TOOLS})
+    if method == "tools/call":
+        key = f"{sid}:{req_id}"              # 不同会话的请求 id 会重复，加上会话前缀
+        me = threading.current_thread()
+        with _running_lock:
+            _inflight.add(key)
+        with _workers_lock:
+            _workers.add(me)
+        try:
+            result = call_tool(params.get("name"), params.get("arguments") or {}, key)
+        finally:
+            with _workers_lock:
+                _workers.discard(me)
+        with _running_lock:
+            cancelled = key in _cancelled
+            _cancelled.discard(key)
+            _inflight.discard(key)
+        return None if cancelled else ok(result)
+    if method == "notifications/cancelled":
+        key = f"{sid}:{params.get('requestId')}"
+        with _running_lock:
+            if key in _inflight:
+                _cancelled.add(key)
+            proc = _running.get(key)
+        if proc:
+            log(f"cancel request {key}")
+            _kill_tree(proc)
+        return None
+    if method.startswith("notifications/") or method == "initialized":
+        return None
+    if req_id is None:
+        return None
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+class _MCPHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = f"pi-tools-mcp/{SERVER_VERSION}"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):       # 只记方法、路径、状态码，不记请求头（里面有令牌）
+        log("http " + (fmt % args))
+
+    def _reply(self, code, obj=None, headers=None):
+        body = b"" if obj is None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        if obj is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _path(self):
+        return self.path.split("?", 1)[0].rstrip("/") or "/"
+
+    def _guard(self) -> bool:
+        """校验路径、Origin（防 DNS 重绑定）和令牌；不通过时已回复错误"""
+        if self._path() != CFG.http_path.rstrip("/"):
+            self._reply(404, {"error": "not found"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin not in CFG.allowed_origins:
+            self._reply(403, {"error": "origin not allowed"})
+            return False
+        if CFG.token:
+            auth = self.headers.get("Authorization", "")
+            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("X-API-Key", "")
+            if not given or not hmac.compare_digest(given.encode(), CFG.token.encode()):
+                self._reply(401, {"error": "unauthorized"}, {"WWW-Authenticate": 'Bearer realm="pi-tools-mcp"'})
+                return False
+        return True
+
+    def do_GET(self):
+        if self._path() == "/healthz":
+            self._reply(200, {"status": "ok", "server": SERVER_NAME, "version": SERVER_VERSION})
+            return
+        if self._guard():
+            self._reply(405, {"error": "SSE stream not supported; use POST"}, {"Allow": "POST, DELETE"})
+
+    def do_DELETE(self):
+        if not self._guard():
+            return
+        sid = self.headers.get("Mcp-Session-Id", "")
+        with _http_lock:
+            existed = _http_sessions.pop(sid, None) is not None
+        self._reply(200 if existed else 404, None if existed else {"error": "unknown session"})
+
+    def do_POST(self):
+        if not self._guard():
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > HTTP_MAX_BODY:
+            self._reply(413, {"error": "request too large"})
+            return
+        try:
+            msg = json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception as e:
+            self._reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}})
+            return
+        batch = isinstance(msg, list)
+        msgs = msg if batch else [msg]
+        headers = {}
+        if any(isinstance(m, dict) and m.get("method") == "initialize" for m in msgs):
+            sid = _http_session_new()
+            headers["Mcp-Session-Id"] = sid
+        else:
+            sid = self.headers.get("Mcp-Session-Id", "")
+            if sid and not _http_session_touch(sid):
+                # 会话不存在（比如服务重启过）：按规范返回 404，客户端会重新 initialize
+                self._reply(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
+                return
+            sid = sid or "-"
+        out = []
+        for m in msgs:
+            try:
+                r = _http_dispatch(m, sid)
+            except Exception as e:
+                log(traceback.format_exc())
+                r = {"jsonrpc": "2.0", "id": m.get("id") if isinstance(m, dict) else None,
+                     "error": {"code": -32603, "message": str(e)}}
+            if r is not None:
+                out.append(r)
+        if not out:
+            self._reply(202, None, headers)
+        else:
+            self._reply(200, out if batch else out[0], headers)
+
+
+class _HTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _make_http_server(host: str, port: int):
+    return _HTTPServer((host, port), _MCPHandler)
+
+
+def serve_http() -> None:
+    host, _, port = CFG.http.rpartition(":")
+    host = host.strip("[]") or "127.0.0.1"
+    httpd = _make_http_server(host, int(port))
+    log(f"starting v{SERVER_VERSION} (Streamable HTTP) on http://{host}:{httpd.server_address[1]}{CFG.http_path}; "
+        f"roots={_all_roots()}; restrict={CFG.restrict}; token={'set' if CFG.token else 'NONE'}; "
+        f"audit={CFG.audit_log or 'off'}")
+    try:
+        httpd.serve_forever(poll_interval=0.5)
+    finally:
+        httpd.server_close()
+        _drain()
 
 
 # --------------------------------------------------------------------------- #
@@ -1714,8 +1933,97 @@ def selftest() -> int:
           extra=any(x["tool"] == "search" for x in recs2) and any(x["tool"] == "read" for x in recs2)
           and any(x.get("check") == "fail" for x in recs2))
 
+    # Streamable HTTP
+    import urllib.error
+    import urllib.request
+    CFG.token, CFG.http_path, CFG.allowed_origins = "t0k-selftest", "/mcp", ["https://allowed.example"]
+    httpd = _make_http_server("127.0.0.1", 0)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def http(method, path="/mcp", body=None, token="t0k-selftest", sid=None, extra=None, timeout=20):
+        h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        if token:
+            h["Authorization"] = "Bearer " + token
+        if sid:
+            h["Mcp-Session-Id"] = sid
+        h.update(extra or {})
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(base + path, data=data, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                return r.status, dict(r.headers), (json.loads(raw) if raw else None)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            return e.code, dict(e.headers), (json.loads(raw) if raw else None)
+
+    def jcheck(label, cond, detail=""):
+        check(label, {"isError": False, "content": [{}]}, extra=cond, detail=detail)
+
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}
+    st, _, b = http("GET", "/healthz", token=None)
+    jcheck("http healthz without token", st == 200 and b["version"] == SERVER_VERSION)
+    st, hd, _ = http("POST", body=init, token=None)
+    jcheck("http rejects missing token", st == 401 and "Bearer" in hd.get("WWW-Authenticate", ""))
+    st, _, _ = http("POST", body=init, token="wrong")
+    jcheck("http rejects wrong token", st == 401)
+    st, hd, b = http("POST", body=init)
+    sid = hd.get("Mcp-Session-Id", "")
+    jcheck("http initialize returns session id", st == 200 and len(sid) == 32 and b["result"]["serverInfo"]["version"]
+           == SERVER_VERSION, detail=str(st))
+    st, _, b = http("POST", body=init, token=None, extra={"X-API-Key": "t0k-selftest"})
+    jcheck("http accepts X-API-Key", st == 200)
+    st, _, b = http("POST", body={"jsonrpc": "2.0", "method": "notifications/initialized"}, sid=sid)
+    jcheck("http notification -> 202", st == 202 and b is None)
+    st, _, b = http("POST", body={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid)
+    jcheck("http tools/list", st == 200 and {t["name"] for t in b["result"]["tools"]} >= {"read", "write", "edit", "bash", "search"})
+    st, _, b = http("POST", body={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                  "params": {"name": "bash", "arguments": {"command": "echo via-http"}}}, sid=sid)
+    jcheck("http tools/call bash", st == 200 and "via-http" in b["result"]["content"][-1]["text"])
+    st, _, b = http("POST", body=[{"jsonrpc": "2.0", "id": 4, "method": "ping"},
+                                  {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                                  {"jsonrpc": "2.0", "id": 5, "method": "tools/list"}], sid=sid)
+    jcheck("http batch", st == 200 and isinstance(b, list) and [x["id"] for x in b] == [4, 5])
+    st, _, _ = http("POST", body={"jsonrpc": "2.0", "id": 6, "method": "ping"}, sid="0" * 32)
+    jcheck("http unknown session -> 404", st == 404)
+    st, hd, _ = http("GET", sid=sid)
+    jcheck("http GET /mcp -> 405", st == 405 and "POST" in hd.get("Allow", ""))
+    st, _, _ = http("POST", body={"jsonrpc": "2.0", "id": 7, "method": "ping"}, sid=sid,
+                    extra={"Origin": "https://evil.example"})
+    jcheck("http rejects foreign Origin", st == 403)
+    st, _, _ = http("POST", body={"jsonrpc": "2.0", "id": 8, "method": "ping"}, sid=sid,
+                    extra={"Origin": "https://allowed.example"})
+    jcheck("http allows configured Origin", st == 200)
+    st, _, _ = http("POST", "/other", body={"jsonrpc": "2.0", "id": 9, "method": "ping"}, sid=sid)
+    jcheck("http wrong path -> 404", st == 404)
+    res = {}
+
+    def slow():
+        res["r"] = http("POST", body={"jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                                      "params": {"name": "bash", "arguments": {"command": "sleep 20"}}}, sid=sid, timeout=30)
+    th = threading.Thread(target=slow)
+    t0 = time.time()
+    th.start()
+    time.sleep(0.5)
+    http("POST", body={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}}, sid=sid)
+    th.join(15)
+    jcheck("http cancel stops the call, no response", res.get("r", (0,))[0] == 202 and time.time() - t0 < 5,
+           detail=str(res.get("r", "")[:1]))
+    st, _, _ = http("DELETE", sid=sid)
+    st2, _, _ = http("POST", body={"jsonrpc": "2.0", "id": 11, "method": "ping"}, sid=sid)
+    jcheck("http DELETE ends the session", st == 200 and st2 == 404)
+    httpd.shutdown()
+    httpd.server_close()
+    CFG.token, CFG.allowed_origins = "", []
+
     print("\nALL PASS" if ok else "\nSOME TESTS FAILED")
     return 0 if ok else 1
+
+
+def _is_loopback(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1", "") or host.startswith("127.")
 
 
 def main() -> None:
@@ -1744,6 +2052,13 @@ def main() -> None:
                     help="do not attach AGENTS.md / CLAUDE.md project instructions")
     ap.add_argument("--rules-ttl", type=float, default=float(os.environ.get("PI_MCP_RULES_TTL", "1800")),
                     help="seconds before the same instruction file is attached again")
+    ap.add_argument("--http", default=os.environ.get("PI_MCP_HTTP", ""),
+                    help="serve MCP over Streamable HTTP on HOST:PORT instead of stdio")
+    ap.add_argument("--http-path", default=os.environ.get("PI_MCP_HTTP_PATH", "/mcp"), help="HTTP endpoint path")
+    ap.add_argument("--token-file", default=os.environ.get("PI_MCP_TOKEN_FILE", ""),
+                    help="file containing the access token (alternative to PI_MCP_TOKEN)")
+    ap.add_argument("--allowed-origin", action="append", default=None,
+                    help="allowed browser Origin for HTTP mode (requests without an Origin header are always allowed)")
     ap.add_argument("--selftest", action="store_true", help="run a local self test and exit")
     a = ap.parse_args()
 
@@ -1765,6 +2080,13 @@ def main() -> None:
     CFG.check = not a.no_check
     CFG.rules = not a.no_rules
     CFG.rules_ttl = max(0.0, a.rules_ttl)
+    CFG.http = (a.http or "").strip()
+    CFG.http_path = "/" + (a.http_path or "/mcp").strip("/")
+    CFG.token = os.environ.get("PI_MCP_TOKEN", "").strip()
+    if a.token_file:
+        with open(os.path.expanduser(a.token_file), encoding="utf-8") as f:
+            CFG.token = f.read().strip()
+    CFG.allowed_origins = a.allowed_origin or [o for o in os.environ.get("PI_MCP_ALLOWED_ORIGINS", "").split(",") if o]
     _prepare_env()
     _cleanup_logs()
 
@@ -1778,7 +2100,17 @@ def main() -> None:
     def _on_sigterm(signum, frame):
         raise SystemExit(0)        # 转成正常退出，serve() 的 finally 会等待正在执行的调用
     signal.signal(signal.SIGTERM, _on_sigterm)
-    serve()
+    if CFG.http:
+        host = CFG.http.rpartition(":")[0].strip("[]")
+        if not CFG.token and not _is_loopback(host):
+            log("refusing to listen on a non-loopback address without a token (set PI_MCP_TOKEN or --token-file)")
+            sys.exit(2)
+        if CFG.token and len(CFG.token) < 24:
+            log("token is too short; use at least 24 random characters (e.g. openssl rand -hex 32)")
+            sys.exit(2)
+        serve_http()
+    else:
+        serve()
 
 
 if __name__ == "__main__":
