@@ -37,17 +37,23 @@ python3 pi_tools_mcp.py --selftest
 手动测一次 MCP 握手：
 
 ```bash
-printf '%s\n' \
+( printf '%s\n' \
  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
- '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bash","arguments":{"command":"pwd && ls"}}}' \
- | python3 pi_tools_mcp.py --root ~/Projects/my-app
+ '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bash","arguments":{"command":"pwd && ls"}}}'
+  sleep 2 ) | python3 pi_tools_mcp.py --root ~/quick_mcp
 ```
+
+应该看到 3 行 JSON 返回：握手、工具列表（read / write / edit / bash）和 `pwd && ls` 的结果（通知消息没有返回）。
+
+> 末尾的 `sleep 2` 不能省：工具调用是异步执行的，stdin 一结束服务就会退出，不等待的话只能看到前两行返回。Quick 里使用时连接一直保持，不受影响。
+> `--root` 指向的目录必须存在，否则服务会报 `root does not exist` 并退出。
+
 
 ## 3. 在 Quick 中接入
 
-在 Quick 桌面端的 MCP / Connectors 设置里（各版本菜单名称可能略有不同，例如 **设置 → Capabilities → Connections → User MCP Servers**），添加一个本地（stdio）MCP 服务：
+在 Quick 桌面端打开 **Customize → Connectors**，添加一个本地连接器（本地 MCP 服务，stdio 类型），填写：
 
 | 字段 | 值 |
 |---|---|
@@ -56,7 +62,7 @@ printf '%s\n' \
 | Args | `/Users/<你>/quick_mcp/code-agent/pi_tools_mcp.py` `--root` `/Users/<你>/Projects/<你的项目>` |
 | Env（可选） | `PI_MCP_RESTRICT=1`（推荐）、`PI_MCP_BASH_TIMEOUT=600` |
 
-> - Command 和 Args 里的路径都要写**绝对路径**，Quick 启动服务时拿不到终端里的 PATH，也不展开 `~`。
+> - Command 和 Args 里的路径都要写**绝对路径**，不要用 `~` 或只写 `python3`：Quick 启动服务时拿不到终端里的 PATH。
 > - 首次创建时 macOS 可能弹出系统对话框确认本地命令，选择允许即可。
 > - 本地连接器只在 Quick 桌面端在线时可用。
 

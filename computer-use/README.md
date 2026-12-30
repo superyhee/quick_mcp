@@ -3,7 +3,7 @@
 让 AWS Quick 看到并操作 Mac 上的原生应用：截图、读取界面元素、鼠标、键盘、菜单、剪贴板。
 这是一个本地 MCP 服务（stdio），由 Quick 桌面端在你的 Mac 上启动。
 
-## 包里有什么
+## 目录里有什么
 
 | 文件 | 说明 |
 |---|---|
@@ -38,7 +38,7 @@ chmod +x install.sh
 
 ## 第 2 步：在 Quick 里添加 MCP 服务
 
-打开 Quick 桌面端 → **设置 → Capabilities → Connections → User MCP Servers**（各版本菜单名称可能略有不同），新增一个本地（stdio）MCP 服务，按安装脚本最后打印的内容填写：
+打开 Quick 桌面端 → **Customize → Connectors**，添加一个本地连接器（本地 MCP 服务，stdio 类型），按安装脚本最后打印的内容填写：
 
 | 字段 | 填写内容（示例，以脚本输出为准） |
 |---|---|
@@ -51,7 +51,7 @@ chmod +x install.sh
 - **命令一定要写 uv 的完整路径**。Quick 启动服务时拿不到你终端里的 PATH，只写 `uv` 通常会找不到。
 - 名称建议就用 `computer-use`，Quick 里的工具会显示为 `computer_use__screenshot` 这样的名字。
 
-保存后，Quick 会启动这个服务。
+保存时 macOS 可能弹出系统对话框确认本地命令，选择允许即可。保存后，Quick 会启动这个服务。本地连接器只在 Quick 桌面端在线时可用。
 
 ## 第 3 步：授予 macOS 权限
 
