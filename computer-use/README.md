@@ -151,6 +151,8 @@ chmod +x install.sh
 
 ## 更新记录
 
+- **0.2.1**
+  - 修复：元素自身没有文字时（如 Finder 侧边栏的行、只有图标的按钮），名称为空；现在从子元素取文字，编号图例和 `text` 过滤都能用
 - **0.2.0**
   - 修复：服务读到的「前台应用」一直停留在启动时的值（白名单判断因此不可靠），改为每次调用时实时获取
   - 修复：`type_text` 会清掉剪贴板里的图片、富文本；现在完整保存并恢复所有类型，期间你复制了新内容时不覆盖
@@ -158,6 +160,6 @@ chmod +x install.sh
   - 修复：白名单可被 `click_menu`、`open_app`、`clipboard` 和坐标点击绕过；改为按实际被操作的应用判断，并改为完全匹配
   - 修复：`click_element` 不校验元素是否还在、位置是否变化
   - 修复：辅助功能查询没有超时
-  - 新增：`screenshot(mark=true)` 截图标号、`screenshot(display=n)` 多屏截图、`wait_for`、紧急停止、工具只读标注、`CU_KEEP_SHOTS` 等配置、日志轮转、依赖锁文件、`--test` 纯逻辑测试（42 项）
+  - 新增：`screenshot(mark=true)` 截图标号、`screenshot(display=n)` 多屏截图、`wait_for`、紧急停止、工具只读标注、`CU_KEEP_SHOTS` 等配置、日志轮转、依赖锁文件、`--test` 纯逻辑测试
   - 多屏截图按 macOS 接口实现，目前只在单屏 Mac 上测试过
 - **0.1.0** 初始版本
