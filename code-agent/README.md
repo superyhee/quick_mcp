@@ -6,7 +6,7 @@
 |---|---|---|
 | `read` | `path`, `offset?`, `limit?` | 读文本文件，默认前 2000 行、最多 50KB，超长行截断；png/jpg/gif/webp 以图片返回 |
 | `write` | `path`, `content` | 新建或整个覆盖文件，自动创建上级目录 |
-| `edit` | `path`, `oldText`, `newText` | 精确替换：`oldText` 必须完全一致且在文件里只出现一次；返回 diff；自动兼容 CRLF；匹配失败时给出最相近的行作提示 |
+| `edit` | `path`, `oldText`, `newText`，或 `path`, `edits` | 精确替换：`oldText` 必须完全一致且在文件里只出现一次；返回 diff；自动兼容 CRLF；匹配失败时给出最相近的行作提示；传 `edits`（`{oldText, newText}` 列表，最多 50 处）可一次改同一文件的多处 |
 | `bash` | `command`, `timeout?` | 在项目根目录执行命令，合并 stdout/stderr；输出超过 2000 行或 50KB 时只保留尾部，完整内容写到临时文件；非 0 退出码或超时会标记为错误；支持取消（整个进程组一起结束） |
 
 服务在 MCP 握手时还会通过 `instructions` 下发一段 Pi 风格的使用规范（先读再改、edit 要精确匹配、长任务用 tmux、状态写到 TODO.md/PLAN.md 等）。
@@ -99,6 +99,14 @@ python3 pi_tools_mcp.py --selftest
 ## 5. 行为说明
 
 - **文件编码**：read/edit/write 支持 UTF-8、带 BOM 的 UTF-8、UTF-16（带 BOM）和 GBK/GB18030。edit 和覆盖写入会**保持文件原来的编码、BOM 和换行风格（CRLF/LF）**；只有能无损往返的解码才会被采用，所以没改动的部分一个字节都不会变。无法识别编码的文件，edit 会直接拒绝并提示用 `iconv` 转换，不会写坏文件；新内容里有原编码表示不了的字符（比如往 GBK 文件里写 emoji）时也会拒绝写入。新建文件一律是 UTF-8。
+- **一次改多处**：edit 传 `edits` 时，每一处都在**调用前的原文**上定位（必须唯一、互不重叠），全部检查通过后一次写入；任何一处失败都不写文件，并逐条指出是第几处出错。单处的 `oldText`/`newText` 用法不变，两种写法不能混用。示例：
+
+  ```json
+  {"path": "src/app.py", "edits": [
+    {"oldText": "TIMEOUT = 30", "newText": "TIMEOUT = 60"},
+    {"oldText": "    retry(3)", "newText": "    retry(5)"}
+  ]}
+  ```
 - **原子写入**：write/edit 先写同目录的临时文件再替换，中途失败不会留下半个文件；保留原文件权限，路径是符号链接时写入链接指向的文件。
 - **后台进程**：bash 在 shell 退出时就返回，`cmd &` 启动的后台进程会继续运行，不会让调用卡到超时。开发服务器这类需要反复看输出的进程，还是建议用 tmux。
 - **大输出**：命令输出直接写到日志文件，不占内存；超过 2000 行或 50KB 时只把尾部返回给模型，完整输出保留在 `$TMPDIR/pi-tools-mcp/`，服务启动时会清理超过 1 天的旧日志。
@@ -131,6 +139,9 @@ python3 pi_tools_mcp.py --selftest
 
 ## 更新记录
 
+- **0.4.0**
+  - edit 支持 `edits`：一次调用改同一文件的多处，全部成功才写入，返回一个合并的 diff；审计日志记录改动处数和行号
+  - 自检扩充到 39 项
 - **0.3.1**
   - bash 输出去掉 ANSI 转义和控制字符、折叠 `\r` 进度条；二进制输出不直接返回，只给日志路径（修复打印二进制文件时 Quick 报 400 错误）
   - 自检扩充到 33 项
