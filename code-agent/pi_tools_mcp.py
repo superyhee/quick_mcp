@@ -28,6 +28,7 @@ import codecs
 import difflib
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -38,7 +39,7 @@ import time
 import traceback
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -487,6 +488,65 @@ def _read_log_tail(path: str):
     return kept.decode("utf-8", errors="replace").lstrip("\ufffd"), total, True
 
 
+# --------------------------------------------------------------------------- #
+# bash 输出清理：去掉终端控制字符，识别二进制输出
+# 原样返回 NUL、ANSI 转义等控制字符，会让模型读到乱码，也可能让 MCP 客户端处理结果失败
+# --------------------------------------------------------------------------- #
+_ANSI_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"              # CSI：颜色、光标移动、清屏
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"    # OSC：窗口标题、超链接
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"             # DCS/SOS/PM/APC
+    r"|\x1b[@-Z\\-_]")                       # 其他两字节转义
+_OVERSTRIKE_RE = re.compile(r".\x08")          # man 页面的加粗/下划线：x\bx、_\bx
+_CTRL_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]")
+_BINARY_SAMPLE = 8192
+_BINARY_RATIO = 0.10
+_BINARY_MIN = 256                  # 太短的输出不做二进制判断，按文本清理
+
+
+def _log_sample(path: str) -> bytes:
+    """日志开头和结尾各取一段，用来判断是不是二进制输出"""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(_BINARY_SAMPLE)
+        if size <= 2 * _BINARY_SAMPLE:
+            return head + f.read()
+        f.seek(size - _BINARY_SAMPLE)
+        return head + f.read()
+
+
+def _looks_binary(sample: bytes) -> bool:
+    """NUL、非文本控制字节、无效 UTF-8 合计超过 10% 时视为二进制（如 cat 了一个可执行文件或图片）"""
+    if len(sample) < _BINARY_MIN:
+        return False
+    bad = sum(1 for b in sample if b < 0x20 and b not in (0x09, 0x0a, 0x0c, 0x0d, 0x1b) or b == 0x7f)
+    bad += sample.decode("utf-8", errors="replace").count("\ufffd")
+    return bad / len(sample) > _BINARY_RATIO
+
+
+def _sanitize(text: str) -> tuple:
+    """返回 (清理后的文本, 去掉的控制字符数)。ANSI 颜色等转义序列静默去掉，不计入。"""
+    text = text.replace("\r\n", "\n")
+    text = _ANSI_RE.sub("", text)
+    if "\r" in text:                     # 进度条：一行里用 \r 反复覆盖，只保留最后显示的内容
+        out = []
+        for line in text.split("\n"):
+            if "\r" in line:
+                parts = [x for x in line.split("\r") if x]
+                line = parts[-1] if parts else ""
+            out.append(line)
+        text = "\n".join(out)
+    while "\x08" in text:
+        new = _OVERSTRIKE_RE.sub("", text, count=0)
+        if new == text:
+            break
+        text = new
+    nul = text.count("\x00")
+    text = text.replace("\x00", "\u2400")    # NUL 显示成 ␀（如 find -print0 的分隔符）
+    text, removed = _CTRL_RE.subn("", text)
+    return text, removed + nul
+
+
 def tool_bash(args: dict, request_id=None) -> tuple:
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
@@ -539,19 +599,26 @@ def tool_bash(args: dict, request_id=None) -> tuple:
             with _running_lock:
                 _running.pop(request_id, None)
 
-    text, total_lines, truncated = _read_log_tail(log_path)
-    if not truncated:
-        try:
-            os.unlink(log_path)
-        except OSError:
-            pass
-
+    notes = []
+    if _looks_binary(_log_sample(log_path)):
+        size = os.path.getsize(log_path)
+        text = (f"(Output looks like binary data, {size} bytes; not shown.) Full output saved to {log_path}. "
+                f"Inspect it with `file {log_path}` or `xxd {log_path} | head`, or redirect binary output to a file.")
+    else:
+        text, total_lines, truncated = _read_log_tail(log_path)
+        if not truncated:
+            try:
+                os.unlink(log_path)
+            except OSError:
+                pass
+        text, removed = _sanitize(text)
+        if truncated:
+            notes.append(f"Output truncated to the last part ({total_lines} lines total). "
+                         f"Full output saved to {log_path}")
+        if removed:
+            notes.append(f"{removed} control character(s) removed or shown as \u2400 (NUL).")
     if not text.strip():
         text = "(no output)"
-    notes = []
-    if truncated:
-        notes.append(f"Output truncated to the last part ({total_lines} lines total). "
-                     f"Full output saved to {log_path}")
     if timed_out:
         notes.append(f"Command timed out after {timeout:g}s and was killed.")
     elif proc.returncode not in (0, None):
@@ -907,6 +974,22 @@ def selftest() -> int:
     check("bash huge output", r, extra="30000 lines total" in txt and len(txt.encode()) <= MAX_OUTPUT_BYTES + 300)
     if saved and os.path.isfile(saved):
         os.unlink(saved)
+    r = call_tool("bash", {"command": r"printf '\033[1;31mred\033[0m \033]0;title\007ok\n'"})
+    check("bash strips ANSI escapes", r, extra=r["content"][0]["text"].rstrip("\n") == "red ok")
+    r = call_tool("bash", {"command": r"printf 'dl 10%%\rdl 55%%\rdl 100%%\r\ndone\r\n'"})
+    check("bash collapses \\r progress", r, extra=r["content"][0]["text"].rstrip("\n") == "dl 100%\ndone")
+    r = call_tool("bash", {"command": r"printf 'a\000b\001c\bd B\bBo\bold\n'"})
+    t = r["content"][0]["text"]
+    check("bash removes control chars", r, extra=t.startswith("a\u2400bd Bold") and "removed" in t, detail=t[:60])
+    r = call_tool("bash", {"command": "head -c 20000 /bin/ls; echo"})
+    t = r["content"][0]["text"]
+    saved = t.split("Full output saved to ", 1)[1].split(". ", 1)[0] if "Full output saved to " in t else ""
+    check("bash binary output not shown", r, extra=t.startswith("(Output looks like binary") and os.path.isfile(saved)
+          and os.path.getsize(saved) >= 20000, detail=t[:70])
+    if saved and os.path.isfile(saved):
+        os.unlink(saved)
+    r = call_tool("bash", {"command": "printf '车辆测试\\n中文输出不受影响\\n'"})
+    check("bash keeps CJK text", r, extra=r["content"][0]["text"].rstrip("\n") == "车辆测试\n中文输出不受影响")
     r = call_tool("bash", {"command": "printf '车辆' | wc -m"})
     check("bash UTF-8 locale", r, extra=r["content"][0]["text"].strip() == "2",
           detail=f"wc -m 车辆 = {r['content'][0]['text'].strip()}, LANG={os.environ.get('LANG', '')}")
