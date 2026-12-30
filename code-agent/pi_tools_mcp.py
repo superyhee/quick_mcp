@@ -47,7 +47,7 @@ import traceback
 import uuid
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.6.0"
+SERVER_VERSION = "0.6.1"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -1551,7 +1551,47 @@ class _MCPHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):       # 只记方法、路径、状态码，不记请求头（里面有令牌）
         log("http " + (fmt % args))
 
+    def parse_request(self):
+        # 同一个处理器对象会处理一条长连接上的多个请求，每个新请求都要重置“请求体已读”标记
+        self._body_done = False
+        return super().parse_request()
+
+    def _drain_body(self):
+        """回复前把还没读的请求体读掉。长连接（比如 Caddy 复用的上游连接）里残留的请求体会被当成下一个请求的开头，
+        导致后面的正常请求解析失败；读不掉的（太大、分块传输、长度不合法）就在回复后关闭连接。"""
+        if getattr(self, "_body_done", False):
+            return
+        self._body_done = True
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            return
+        if n < 0 or n > HTTP_MAX_BODY:
+            self.close_connection = True
+        elif n:
+            self.rfile.read(n)
+
+    def _read_body(self):
+        """读取请求体；返回 bytes，长度不合法或太大时返回 None（调用方回 413，并关闭连接）"""
+        self._body_done = True
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return None
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n < 0 or n > HTTP_MAX_BODY:
+            self.close_connection = True
+            return None
+        return self.rfile.read(n) if n else b""
+
     def _reply(self, code, obj=None, headers=None):
+        self._drain_body()
         body = b"" if obj is None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         if obj is not None:
@@ -1560,6 +1600,8 @@ class _MCPHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for k, v in (headers or {}).items():
             self.send_header(k, v)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if body:
             self.wfile.write(body)
@@ -1602,15 +1644,12 @@ class _MCPHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._guard():
             return
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = -1
-        if n < 0 or n > HTTP_MAX_BODY:
-            self._reply(413, {"error": "request too large"})
+        raw = self._read_body()
+        if raw is None:
+            self._reply(413, {"error": "request too large or unsupported transfer encoding"})
             return
         try:
-            msg = json.loads(self.rfile.read(n).decode("utf-8"))
+            msg = json.loads(raw.decode("utf-8"))
         except Exception as e:
             self._reply(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}})
             return
@@ -2011,6 +2050,21 @@ def selftest() -> int:
     th.join(15)
     jcheck("http cancel stops the call, no response", res.get("r", (0,))[0] == 202 and time.time() - t0 < 5,
            detail=str(res.get("r", "")[:1]))
+    # 同一条长连接上：先发一个会被拒绝、带请求体的请求，再发正常请求（模拟 Caddy 复用上游连接）
+    import http.client as _httpclient
+    hc = _httpclient.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+    seq = []
+    for path, tok in (("/healthz", None), ("/other", "t0k-selftest"), ("/mcp", None), ("/mcp", "t0k-selftest")):
+        hh = {"Content-Type": "application/json", "Mcp-Session-Id": sid}
+        if tok:
+            hh["Authorization"] = "Bearer " + tok
+        hc.request("POST", path, body=json.dumps({"jsonrpc": "2.0", "id": 50, "method": "ping"}), headers=hh)
+        rr = hc.getresponse()
+        rr.read()
+        seq.append(rr.status)
+    hc.close()
+    jcheck("http keep-alive: rejected request body does not leak into the next request", seq == [404, 404, 401, 200],
+           detail=str(seq))
     st, _, _ = http("DELETE", sid=sid)
     st2, _, _ = http("POST", body={"jsonrpc": "2.0", "id": 11, "method": "ping"}, sid=sid)
     jcheck("http DELETE ends the session", st == 200 and st2 == 404)

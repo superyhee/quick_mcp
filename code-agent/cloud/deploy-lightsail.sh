@@ -7,7 +7,7 @@
 #   ./deploy-lightsail.sh status          实例状态、MCP 地址、健康检查
 #   ./deploy-lightsail.sh token           打印访问令牌（填到 Quick 连接器里）
 #   ./deploy-lightsail.sh rotate-token    换新令牌并重启
-#   ./deploy-lightsail.sh allow-ssh       把 SSH 放行到你当前的公网 IP（换了网络时用）
+#   ./deploy-lightsail.sh allow-ssh       把 SSH 放行到你当前的 SSH 出口 IP（换了网络时用；也可 SSH_CIDR=x.x.x.x/32 指定）
 #   ./deploy-lightsail.sh ssh             登录实例
 #   ./deploy-lightsail.sh destroy [--no-final-snapshot]   先建最终快照，再删除实例和静态 IP
 #
@@ -57,13 +57,34 @@ host()    { if [[ -n "${DOMAIN}" ]]; then echo "${DOMAIN}"; elif [[ -f "${STATE}
 remote()  { ssh "${SSH_OPTS[@]}" "ec2-user@$(ip)" "$@"; }
 my_ip()   { curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]'; }
 
-open_ports() {
-  local me; me="$(my_ip)" || die "取不到本机公网 IP"
-  say "防火墙：80/443 对外开放；22 只放行你当前的 IP ${me}"
+set_ports() {
   "${LS[@]}" put-instance-public-ports --instance-name "${NAME}" --port-infos \
     "fromPort=80,toPort=80,protocol=tcp,cidrs=0.0.0.0/0" \
     "fromPort=443,toPort=443,protocol=tcp,cidrs=0.0.0.0/0" \
-    "fromPort=22,toPort=22,protocol=tcp,cidrs=${me}/32" >/dev/null
+    "fromPort=22,toPort=22,protocol=tcp,cidrs=$1" >/dev/null
+}
+
+open_ports() {
+  # 公司 VPN 往往按目的地走不同的出口 IP，checkip 看到的不一定是 SSH 用的那个。
+  # 所以先临时开放 22（只接受密钥登录），SSH 登进去读出真实来源 IP，再收紧到这个 IP。也可用 SSH_CIDR 直接指定。
+  if [[ -n "${SSH_CIDR:-}" ]]; then
+    say "防火墙：80/443 对外开放；22 只放行 ${SSH_CIDR}"
+    set_ports "${SSH_CIDR}"; return
+  fi
+  local t0 src=""; t0=$(date +%s)
+  say "临时开放 22 端口，探测你的 SSH 出口 IP…"
+  set_ports 0.0.0.0/0
+  for _ in $(seq 1 36); do
+    src="$(remote 'echo ${SSH_CLIENT%% *}' 2>/dev/null || true)"
+    [[ "${src}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+    src=""; sleep 5
+  done
+  if [[ -z "${src}" ]]; then
+    set_ports "$(my_ip)/32"
+    die "3 分钟内 SSH 登不上，已把 22 收回为只放行 $(my_ip)；网络环境特殊时用 SSH_CIDR=x.x.x.x/32 ./deploy-lightsail.sh allow-ssh"
+  fi
+  set_ports "${src}/32"
+  say "防火墙：80/443 对外开放；22 只放行你的 SSH 出口 IP ${src}（临时开放了 $(( $(date +%s) - t0 )) 秒）"
 }
 
 wait_running() {
