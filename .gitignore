@@ -1,0 +1,19 @@
+# 运行时产物（截图、日志可能包含屏幕内容和个人数据）
+screenshots/
+logs/
+*.log
+*.bak.*
+quick-mcp-config.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store
+
+# 敏感文件
+.env
+*.pem
+*.key
