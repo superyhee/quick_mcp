@@ -26,9 +26,11 @@ import argparse
 import base64
 import codecs
 import difflib
+import fnmatch
 import json
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -39,7 +41,7 @@ import time
 import traceback
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.4.0"
+SERVER_VERSION = "0.5.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -49,7 +51,16 @@ BASH_MAX_LINES = 2000              # bash 输出保留尾部 2000 行（同 Pi�
 LOG_DIR = os.path.join(tempfile.gettempdir(), "pi-tools-mcp")   # bash 输出日志目录
 LOG_MAX_AGE = 24 * 3600            # 启动时清理超过 1 天的旧日志
 AUDIT_MAX_BYTES = 5 * 1024 * 1024  # 审计日志超过 5MB 轮转为 .1
-AUDITED_TOOLS = ("write", "edit", "bash")
+AUDITED_TOOLS = ("write", "edit", "bash", "read", "search")
+CHECK_TIMEOUT = 10                 # 改完自动检查：单个检查命令的超时秒数
+CHECK_MAX_LINES = 20               # 检查结果最多返回多少行
+RULE_FILES = ("AGENTS.md", "CLAUDE.md", "AGENT.md", ".cursorrules", os.path.join(".github", "copilot-instructions.md"))
+RULES_FILE_MAX = 8 * 1024          # 单个规矩文件最多附带多少字节
+RULES_TOTAL_MAX = 16 * 1024        # 一次最多附带多少字节
+SEARCH_MAX_RESULTS = 500
+SEARCH_IGNORE_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", "env", "dist", "build",
+                      ".next", ".nuxt", ".cache", "target", ".idea", ".vscode", ".tox", ".mypy_cache",
+                      ".pytest_cache", ".ruff_cache", ".gradle", "Pods", "DerivedData", "coverage", ".terraform"}
 IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -59,9 +70,11 @@ IMAGE_TYPES = {
 }
 
 # 写给模型的使用说明（参考 Pi 的系统提示词，通过 MCP initialize 的 instructions 下发）
-SERVER_INSTRUCTIONS = """You have Pi-style coding tools: read, write, edit, bash.
+SERVER_INSTRUCTIONS = """You have Pi-style coding tools: read, write, edit, bash, search.
 Guidelines:
-- Use bash for file operations like ls, grep (or rg), find, git, running tests and builds.
+- Use search to find code (it respects .gitignore and skips node_modules/build output, results have file:line). Use bash for ls, find, git, running tests and builds.
+- After write/edit the server checks the file automatically (syntax, and ruff/node when available) and appends the result. If it reports problems, fix them before moving on.
+- The first time you work in a directory, the server attaches the project's instruction files (AGENTS.md, CLAUDE.md, ...). Follow them.
 - Use read to examine files before editing. Large files: use offset/limit.
 - Use edit for precise changes. oldText must match the file EXACTLY (including whitespace) and be unique; include surrounding lines to make it unique.
 - To change several places in the same file, call edit once with `edits` (a list of {oldText, newText}) instead of calling edit repeatedly. All edits are matched against the file as it was before the call and are applied together; if any edit does not match, nothing is written.
@@ -86,6 +99,10 @@ class Config:
     restrict = False
     audit_log: str | None = None
     shutdown_grace = 30.0
+    check = True                # write/edit 后自动检查
+    rules = True                # 自动附带项目规矩文件
+    rules_ttl = 1800.0          # 同一个规矩文件多久后再附带一次（服务进程可能跨多次对话）
+    global_rules = os.path.join("~", ".pi-tools-mcp", "AGENTS.md")
     bash_timeout: float | None = 300.0
     shell = "/bin/bash"
 
@@ -100,7 +117,8 @@ def _augment_path() -> None:
     extra = [
         "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin",
         os.path.join(home, ".local", "bin"), os.path.join(home, ".cargo", "bin"),
-        os.path.join(home, ".bun", "bin"), "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+        os.path.join(home, ".bun", "bin"), "/Library/Frameworks/Python.framework/Versions/Current/bin",
+        "/usr/bin", "/bin", "/usr/sbin", "/sbin",
     ]
     parts = os.environ.get("PATH", "").split(os.pathsep)
     for d in extra:
@@ -179,6 +197,8 @@ def audit(tool: str, **kw) -> None:
 def _audit_args(name: str, args: dict) -> dict:
     if name == "bash":
         return {"command": str(args.get("command", ""))[:2000], "cwd": args.get("cwd") or CFG.root}
+    if name == "search":
+        return {"pattern": str(args.get("pattern", ""))[:200], "path": args.get("path") or CFG.root}
     return {"path": args.get("path")}
 
 
@@ -264,6 +284,427 @@ def _atomic_write(path: str, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+# --------------------------------------------------------------------------- #
+# 改完自动检查：语法 + 可用的快速检查工具，结果附在 write/edit 的返回里
+# --------------------------------------------------------------------------- #
+def _run_check(cmd: list, cwd: str):
+    """返回 (退出码, 输出)；命令不存在返回 None"""
+    if not shutil.which(cmd[0]):
+        return None
+    try:
+        p = subprocess.run(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=CHECK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return 0, ""                       # 超时不当成错误，只是没检查完
+    except OSError:
+        return None
+    return p.returncode, p.stdout.decode("utf-8", errors="replace")
+
+
+def _check_file(path: str, text: str):
+    """检查刚写入的文件。返回 (用到的检查列表, 问题列表)；不认识的文件类型返回 ([], [])。"""
+    if not CFG.check:
+        return [], []
+    ext = os.path.splitext(path)[1].lower()
+    first = text.split("\n", 1)[0] if text.startswith("#!") else ""
+    cwd = os.path.dirname(path) or CFG.root
+    used, problems = [], []
+    if ext in (".py", ".pyw") or ("python" in first):
+        used.append("python syntax")
+        try:
+            compile(text, path, "exec", dont_inherit=True)
+        except SyntaxError as e:
+            problems.append(f"line {e.lineno}, col {e.offset}: SyntaxError: {e.msg}")
+        except ValueError as e:
+            problems.append(f"ValueError: {e}")
+        if not problems:
+            r = _run_check(["ruff", "check", "--isolated", "--no-cache", "--quiet", "--output-format", "concise",
+                            "--select", "E9,F63,F7,F82", path], cwd)
+            if r is not None:
+                used.append("ruff (syntax errors, undefined names)")
+                if r[0] not in (0,) and r[1].strip():
+                    problems += [ln.replace(path + ":", "line ") for ln in r[1].strip().splitlines()
+                                 if ln.strip() and not ln.startswith("Found ")]
+    elif ext == ".json":
+        used.append("json")
+        try:
+            json.loads(text)
+        except ValueError as e:
+            problems.append(str(e))
+    elif ext == ".toml":
+        try:
+            import tomllib
+            used.append("toml")
+            try:
+                tomllib.loads(text)
+            except tomllib.TOMLDecodeError as e:
+                problems.append(str(e))
+        except ImportError:
+            pass
+    elif ext in (".yaml", ".yml"):
+        try:
+            import yaml
+            used.append("yaml")
+            try:
+                list(yaml.safe_load_all(text))
+            except yaml.YAMLError as e:
+                problems.append(str(e).replace("\n", " "))
+        except ImportError:
+            pass
+    elif ext in (".xml", ".plist", ".svg", ".xib", ".storyboard"):
+        import xml.etree.ElementTree as ET
+        used.append("xml")
+        try:
+            ET.parse(path)
+        except ET.ParseError as e:
+            problems.append(str(e))
+    elif ext in (".js", ".mjs", ".cjs"):
+        r = _run_check(["node", "--check", path], cwd)
+        if r is not None:
+            used.append("node --check")
+            if r[0] != 0:
+                problems += [ln for ln in r[1].strip().splitlines() if ln.strip() and not ln.startswith("Node.js v")]
+    elif ext in (".sh", ".bash") or first.endswith(("bash", "/sh")):
+        r = _run_check(["bash", "-n", path], cwd)
+        if r is not None:
+            used.append("bash -n")
+            if r[0] != 0:
+                problems += [ln.replace(path + ": ", "") for ln in r[1].strip().splitlines() if ln.strip()]
+    elif ext == ".zsh":
+        r = _run_check(["zsh", "-n", path], cwd)
+        if r is not None:
+            used.append("zsh -n")
+            if r[0] != 0:
+                problems += r[1].strip().splitlines()
+    elif ext == ".rb":
+        r = _run_check(["ruby", "-c", path], cwd)
+        if r is not None:
+            used.append("ruby -c")
+            if r[0] != 0:
+                problems += [ln for ln in r[1].strip().splitlines() if ln.strip()]
+    elif ext == ".go":
+        r = _run_check(["gofmt", "-e", "-l", path], cwd)
+        if r is not None:
+            used.append("gofmt -e")
+            if r[0] != 0:
+                problems += r[1].strip().splitlines()
+    elif ext == ".php":
+        r = _run_check(["php", "-l", path], cwd)
+        if r is not None:
+            used.append("php -l")
+            if r[0] != 0:
+                problems += [ln for ln in r[1].strip().splitlines() if ln.strip() and "No syntax errors" not in ln]
+    if len(problems) > CHECK_MAX_LINES:
+        problems = problems[:CHECK_MAX_LINES] + [f"... ({len(problems) - CHECK_MAX_LINES} more)"]
+    return used, problems
+
+
+def _check_note(used: list, problems: list) -> str:
+    if not used:
+        return ""
+    if not problems:
+        return f"\n\n[Check passed: {', '.join(used)}]"
+    lines = "\n".join("  " + _sanitize(p)[0][:300] for p in problems)
+    return (f"\n\n[Check found problems ({', '.join(used)}). The file WAS written; fix these before moving on:]\n"
+            + lines)
+
+
+# --------------------------------------------------------------------------- #
+# 项目规矩：第一次在某个目录工作时，把那里的 AGENTS.md / CLAUDE.md 等附在结果里
+# --------------------------------------------------------------------------- #
+_rules_shown: dict = {}          # 规矩文件真实路径 -> (修改时间, 上次附带的时间)
+_rules_lock = threading.Lock()
+
+
+def _rule_dirs(target: str) -> list:
+    """从项目根目录的上级（最多到 home）一直到 target 所在目录，由外到内"""
+    target = os.path.realpath(target)
+    if os.path.isfile(target):
+        target = os.path.dirname(target)
+    root = next((os.path.realpath(r) for r in _all_roots()
+                 if target == os.path.realpath(r) or target.startswith(os.path.realpath(r).rstrip(os.sep) + os.sep)),
+                None)
+    if root is None:
+        return []
+    home = os.path.realpath(os.path.expanduser("~"))
+    dirs, d = [], target
+    while True:                                   # target → root
+        dirs.append(d)
+        if d == root:
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    d = os.path.dirname(root)                     # root 的上级，到 home 为止，最多 4 层
+    for _ in range(4):
+        if not d or not (d == home or d.startswith(home + os.sep)) or d == os.path.dirname(d):
+            break
+        dirs.append(d)
+        if d == home:
+            break
+        d = os.path.dirname(d)
+    return list(reversed(dirs))
+
+
+def _rules_banner(target):
+    """返回需要附带的规矩说明文本；没有新的（或都在 TTL 内附带过）返回空字符串"""
+    if not CFG.rules or not target:
+        return ""
+    files = []
+    g = os.path.expanduser(CFG.global_rules) if CFG.global_rules else ""
+    if g and os.path.isfile(g):
+        files.append(g)
+    for d in _rule_dirs(target):
+        for name in RULE_FILES:
+            f = os.path.join(d, name)
+            if os.path.isfile(f):
+                files.append(f)
+    now = time.time()
+    parts, total = [], 0
+    with _rules_lock:
+        for f in files:
+            rp = os.path.realpath(f)
+            try:
+                mtime = os.path.getmtime(rp)
+            except OSError:
+                continue
+            prev = _rules_shown.get(rp)
+            if prev and prev[0] == mtime and now - prev[1] < CFG.rules_ttl:
+                continue
+            try:
+                with open(rp, "rb") as fh:
+                    raw = fh.read(RULES_FILE_MAX + 1)
+            except OSError:
+                continue
+            body = raw[:RULES_FILE_MAX].decode("utf-8", errors="replace").strip()
+            if len(raw) > RULES_FILE_MAX:
+                body += f"\n... (truncated; read {rp} for the rest)"
+            if total + len(body) > RULES_TOTAL_MAX and parts:
+                break
+            total += len(body)
+            parts.append(f"--- {rp} ---\n{body}")
+            _rules_shown[rp] = (mtime, now)
+    if not parts:
+        return ""
+    return ("[Project instructions found for this directory. Follow them for all work here; "
+            "they take precedence over general habits.]\n" + "\n\n".join(parts))
+
+
+def _rules_target(name: str, args: dict):
+    try:
+        if name in ("read", "write", "edit"):
+            return resolve_path(args.get("path", ""))
+        if name == "bash":
+            return resolve_path(str(args["cwd"])) if args.get("cwd") else CFG.root
+        if name == "search":
+            return resolve_path(str(args["path"])) if args.get("path") else CFG.root
+    except ToolError:
+        return None
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# 搜索：rg（如果装了）→ git grep（在 git 仓库里）→ Python 遍历；都会跳过 .gitignore / node_modules
+# --------------------------------------------------------------------------- #
+def _rel(p: str) -> str:
+    for r in _all_roots():
+        rr = os.path.realpath(r)
+        rp = os.path.realpath(p)
+        if rp == rr:
+            return "."
+        if rp.startswith(rr.rstrip(os.sep) + os.sep):
+            rel = os.path.relpath(rp, rr)
+            return rel if r == CFG.root else rp
+    return p
+
+
+def _git_root(d: str):
+    try:
+        p = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=5)
+        return p.stdout.decode().strip() if p.returncode == 0 and p.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _search_rg(pattern, target, glob, icase, literal, context, files_only):
+    cmd = ["rg", "--line-number", "--no-heading", "--color=never", "--max-columns", "300", "--max-columns-preview",
+           "--max-filesize", "2M", "-i" if icase else "-s"]
+    if literal:
+        cmd.append("-F")
+    if context and not files_only:
+        cmd += ["-C", str(context)]
+    if files_only:
+        cmd.append("-l")
+    if glob:
+        cmd += ["-g", glob]
+    cmd += ["-e", pattern, "--", target]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if p.returncode == 2:
+        raise ToolError("rg: " + p.stderr.decode("utf-8", errors="replace").strip()[:500])
+    return p.stdout.decode("utf-8", errors="replace").splitlines()
+
+
+def _search_git(pattern, target, groot, glob, icase, literal, context, files_only):
+    d = target if os.path.isdir(target) else os.path.dirname(target)
+    cmd = ["git", "-C", d, "-c", "grep.lineNumber=true", "grep", "-n", "-I", "--no-color", "--untracked",
+           "-F" if literal else "-E"]
+    if icase:
+        cmd.append("-i")
+    if context and not files_only:
+        cmd += ["-C", str(context)]
+    if files_only:
+        cmd.append("-l")
+    cmd += ["-e", pattern, "--"]
+    if os.path.isfile(target):
+        cmd.append(os.path.basename(target))
+    else:
+        cmd += [f":(glob)**/{glob}", f":(glob){glob}"] if glob else ["."]
+        # 没被 .gitignore 忽略的依赖、构建目录也跳过（和 rg / Python 后端一致）
+        cmd += [f":(exclude,glob)**/{d}/**" for d in sorted(SEARCH_IGNORE_DIRS)]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+    if p.returncode not in (0, 1):
+        raise ToolError("git grep: " + p.stderr.decode("utf-8", errors="replace").strip()[:500])
+    out = []
+    for ln in p.stdout.decode("utf-8", errors="replace").splitlines():
+        if ln == "--":
+            out.append(ln)
+            continue
+        # 输出里的文件名是相对 d 的，换成绝对路径再统一处理
+        if files_only:
+            out.append(os.path.join(d, ln))
+        else:
+            m = re.match(r"^(.*?)([:-])(\d+)([:-])(.*)$", ln)
+            out.append(f"{os.path.join(d, m.group(1))}{m.group(2)}{m.group(3)}{m.group(4)}{m.group(5)}" if m else ln)
+    return out
+
+
+def _search_py(pattern, target, glob, icase, literal, context, files_only, limit):
+    flags = re.IGNORECASE if icase else 0
+    try:
+        rx = re.compile(re.escape(pattern) if literal else pattern, flags)
+    except re.error as e:
+        raise ToolError(f"Invalid regex: {e}")
+    if os.path.isfile(target):
+        paths = [target]
+    else:
+        paths = []
+        for dp, dns, fns in os.walk(target):
+            dns[:] = sorted(x for x in dns if x not in SEARCH_IGNORE_DIRS and not x.startswith("."))
+            for fn in sorted(fns):
+                if glob and not fnmatch.fnmatch(fn, glob) and not fnmatch.fnmatch(
+                        os.path.relpath(os.path.join(dp, fn), target), glob):
+                    continue
+                paths.append(os.path.join(dp, fn))
+    out, hits = [], 0
+    for fp in paths:
+        try:
+            if os.path.getsize(fp) > 2 * 1024 * 1024:
+                continue
+            with open(fp, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:
+            continue
+        dec = _decode_text(raw)
+        lines = (dec[0] if dec else raw.decode("utf-8", errors="replace")).splitlines()
+        matched = [i for i, ln in enumerate(lines) if rx.search(ln)]
+        if not matched:
+            continue
+        if files_only:
+            out.append(fp)
+            hits += 1
+        else:
+            shown = set()
+            for i in matched:
+                lo, hi = max(0, i - context), min(len(lines), i + context + 1)
+                if context and out and lo not in shown and shown:
+                    out.append("--")
+                for j in range(lo, hi):
+                    if j in shown:
+                        continue
+                    shown.add(j)
+                    out.append(f"{fp}{':' if j == i or j in matched else '-'}{j + 1}{':' if j in matched else '-'}{lines[j]}")
+                hits += 1
+        if hits >= limit + 1:
+            break
+    return out
+
+
+def tool_search(args: dict) -> list:
+    pattern = args.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ToolError("pattern (non-empty string) is required")
+    target = resolve_path(args.get("path") or CFG.root)
+    if not os.path.exists(target):
+        raise ToolError(f"Path not found: {target}")
+    glob = (args.get("glob") or "").strip() or None
+    literal = bool(args.get("literal"))
+    files_only = bool(args.get("files_only"))
+    icase = args.get("ignore_case")
+    if icase is None:                       # smart case：全小写时忽略大小写
+        icase = pattern == pattern.lower()
+    try:
+        context = max(0, min(int(args.get("context") or 0), 5))
+        limit = max(1, min(int(args.get("max_results") or 100), SEARCH_MAX_RESULTS))
+    except (TypeError, ValueError):
+        raise ToolError("context and max_results must be integers")
+    if shutil.which("rg"):
+        backend, lines = "rg", _search_rg(pattern, target, glob, icase, literal, context, files_only)
+    else:
+        groot = _git_root(target if os.path.isdir(target) else os.path.dirname(target))
+        if groot:
+            backend, lines = "git grep", _search_git(pattern, target, groot, glob, icase, literal, context, files_only)
+        else:
+            backend, lines = "python", _search_py(pattern, target, glob, icase, literal, context, files_only, limit)
+    # 统计并截断：files_only 时每行一个文件；否则按 "路径:行号:" 的匹配行计数（上下文行用 "-" 分隔）
+    out, hits, files = [], 0, set()
+    match_rx = re.compile(r"^(.*?):(\d+):")
+    ctx_rx = re.compile(r"^(.*?)-(\d+)-")
+    truncated = False
+    for ln in lines:
+        if files_only:
+            if hits >= limit:
+                truncated = True
+                break
+            out.append(_rel(ln))
+            hits += 1
+            continue
+        if ln == "--":
+            out.append(ln)
+            continue
+        m = match_rx.match(ln)
+        if m and os.path.exists(m.group(1)):
+            if hits >= limit:
+                truncated = True
+                break
+            hits += 1
+            files.add(m.group(1))
+            out.append(f"{_rel(m.group(1))}:{m.group(2)}:{ln[m.end():]}")
+            continue
+        m = ctx_rx.match(ln)
+        if m and os.path.exists(m.group(1)):
+            out.append(f"{_rel(m.group(1))}-{m.group(2)}-{ln[m.end():]}")
+        else:
+            out.append(ln)
+    while out and out[-1] == "--":
+        out.pop()
+    if not hits:
+        return [{"type": "text", "text": f"No matches for {pattern!r} in {_rel(target)} (backend: {backend})."}]
+    body = "\n".join(out)
+    body, _ = _sanitize(body)
+    body = _clip_bytes(body, MAX_OUTPUT_BYTES)
+    if files_only:
+        head = f"{hits}{'+' if truncated else ''} file(s) match {pattern!r} (backend: {backend})"
+    else:
+        head = f"{hits}{'+' if truncated else ''} match(es) in {len(files)} file(s) for {pattern!r} (backend: {backend})"
+    tail = (f"\n\n[Showing the first {limit} results. Narrow the search with path or glob, or raise max_results.]"
+            if truncated else "")
+    return [{"type": "text", "text": head + "\n" + body + tail}]
 
 
 # --------------------------------------------------------------------------- #
@@ -357,11 +798,14 @@ def tool_write(args: dict) -> list:
             enc, bom = decoded[1], decoded[2]
     data = _encode_text(content, enc, bom, path)
     _atomic_write(path, data)
-    audit("write", path=path, bytes=len(data), created=not existed, encoding=_encoding_label(enc, bom), ok=True)
+    used, problems = _check_file(path, content)
+    audit("write", path=path, bytes=len(data), created=not existed, encoding=_encoding_label(enc, bom), ok=True,
+          check=("fail" if problems else "ok") if used else None)
     n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
     verb = "Overwrote" if existed else "Created"
     note = "" if (enc == "utf-8" and not bom) else f", kept encoding {_encoding_label(enc, bom)}"
-    return [{"type": "text", "text": f"{verb} {path} ({len(data)} bytes, {n_lines} lines{note})"}]
+    return [{"type": "text", "text": f"{verb} {path} ({len(data)} bytes, {n_lines} lines{note})"
+             + _check_note(used, problems)}]
 
 
 MAX_EDITS = 50
@@ -379,7 +823,9 @@ def _close_hint(old: str, content: str) -> str:
 def _edit_list(args: dict) -> tuple:
     """返回 ([(oldText, newText)], 是否多处模式)。兼容单处的 oldText/newText 和多处的 edits。"""
     edits = args.get("edits")
-    has_single = args.get("oldText") is not None or args.get("newText") is not None
+    # 有的客户端会把 schema 里的字段都补上空字符串；和 edits 一起出现时，空的 oldText/newText 当作没传
+    has_single = args.get("oldText") not in (None, "") or (edits is None and args.get("newText") is not None) \
+        or (edits is not None and args.get("newText") not in (None, ""))
     if edits is None:
         old, new = args.get("oldText"), args.get("newText")
         if not isinstance(old, str) or old == "":
@@ -467,8 +913,9 @@ def tool_edit(args: dict) -> list:
 
     # 生成 diff，方便模型和用户确认改动
     lines = [content[:st].count("\n") + 1 for st, _, _, _ in spans]
+    used, problems = _check_file(path, updated)
     audit("edit", path=path, line=lines[0], edits=len(spans), lines=lines,
-          encoding=_encoding_label(enc, bom), ok=True)
+          encoding=_encoding_label(enc, bom), ok=True, check=("fail" if problems else "ok") if used else None)
     diff = list(difflib.unified_diff(
         content.splitlines(), updated.splitlines(),
         fromfile=f"a/{os.path.basename(path)}", tofile=f"b/{os.path.basename(path)}",
@@ -481,7 +928,8 @@ def tool_edit(args: dict) -> list:
     else:
         summary = f"Edited {path}: applied {len(spans)} edits (lines {', '.join(map(str, lines))})."
     text = f"{summary}{enc_note}\n" + "\n".join(diff)
-    return [{"type": "text", "text": _clip_bytes(text, MAX_OUTPUT_BYTES)}]
+    note = _check_note(used, problems)
+    return [{"type": "text", "text": _clip_bytes(text, MAX_OUTPUT_BYTES - len(note.encode("utf-8"))) + note}]
 
 
 _running: dict = {}            # request id -> Popen，用于取消
@@ -716,7 +1164,8 @@ TOOLS = [
         "description": (
             "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. "
             "Automatically creates parent directories. Use only for new files or complete rewrites. "
-            "New files are UTF-8; overwriting keeps the existing file's encoding."),
+            "New files are UTF-8; overwriting keeps the existing file's encoding. "
+            "The file is checked afterwards (syntax; ruff/node when available) and problems are reported in the result."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -734,7 +1183,8 @@ TOOLS = [
             "and must be unique in the file. Use this for precise, surgical edits. "
             "To change several places in one file, pass `edits` (a list of {oldText, newText}) instead of "
             "oldText/newText: every oldText is matched against the original file, edits must not overlap, "
-            "and they are applied together in one write. If any edit fails, nothing is written."),
+            "and they are applied together in one write. If any edit fails, nothing is written. "
+            "The file is checked afterwards (syntax; ruff/node when available) and problems are reported in the result."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -760,6 +1210,29 @@ TOOLS = [
             "required": ["path"],
         },
         "annotations": {"title": "Edit file", "destructiveHint": True},
+    },
+    {
+        "name": "search",
+        "description": (
+            "Search file contents with a regular expression (or a literal string). Respects .gitignore and skips "
+            "node_modules, build output and binary files. Returns file:line:text, paths relative to the project root. "
+            "Prefer this over grep/find in bash: results are smaller and more precise. "
+            "Smart case: an all-lowercase pattern is case-insensitive."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pattern": {"type": "string", "description": "Regular expression to search for (or a literal string with literal=true)"},
+                "path": {"type": "string", "description": "File or directory to search (relative or absolute). Defaults to the project root."},
+                "glob": {"type": "string", "description": "Only search files matching this glob, e.g. *.py or src/**/*.ts"},
+                "literal": {"type": "boolean", "description": "Treat pattern as a plain string, not a regex"},
+                "ignore_case": {"type": "boolean", "description": "Force case-insensitive (true) or case-sensitive (false)"},
+                "context": {"type": "integer", "description": "Lines of context around each match (0-5)"},
+                "files_only": {"type": "boolean", "description": "Only list matching file paths"},
+                "max_results": {"type": "integer", "description": f"Maximum matches to return (default 100, max {SEARCH_MAX_RESULTS})"},
+            },
+            "required": ["pattern"],
+        },
+        "annotations": {"title": "Search code", "readOnlyHint": True},
     },
     {
         "name": "bash",
@@ -793,8 +1266,15 @@ def call_tool(name: str, args: dict, request_id=None) -> dict:
             content, is_error = tool_edit(args), False
         elif name == "bash":
             content, is_error = tool_bash(args, request_id)
+        elif name == "search":
+            content, is_error = tool_search(args), False
         else:
             return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
+        if name in ("read", "search"):
+            audit(name, **_audit_args(name, args), ok=True)
+        banner = _rules_banner(_rules_target(name, args))
+        if banner:
+            content = [{"type": "text", "text": banner}] + list(content)
         return {"content": content, "isError": is_error}
     except ToolError as e:
         if name in AUDITED_TOOLS:
@@ -976,6 +1456,9 @@ def selftest() -> int:
     CFG.roots = [CFG.root]
     audit_dir = tempfile.mkdtemp(prefix="pi-mcp-audit-")
     CFG.audit_log = os.path.join(audit_dir, "audit.log")
+    CFG.global_rules = ""
+    CFG.check, CFG.rules = True, True
+    _rules_shown.clear()
     ok = True
 
     def check(label, res, expect_error=False, extra=True, detail=""):
@@ -1023,6 +1506,9 @@ def selftest() -> int:
     check("multi edit matches original text", r, extra=raw("multi.py").startswith(b"A = B\nB = A\n"))
     check("edit rejects both forms", call_tool("edit", {"path": "multi.py", "oldText": "A", "newText": "Z",
                                                           "edits": [{"oldText": "B", "newText": "Y"}]}), True)
+    r = call_tool("edit", {"path": "multi.py", "oldText": "", "newText": "",
+                           "edits": [{"oldText": "B = A", "newText": "B = 1"}]})
+    check("edits with empty oldText/newText placeholders", r, extra=b"B = 1" in raw("multi.py"))
     put("crlf.txt", b"one\r\ntwo\r\nthree\r\n")
     call_tool("edit", {"path": "crlf.txt", "edits": [{"oldText": "one\ntwo", "newText": "1\n2"},
                                                        {"oldText": "three", "newText": "3"}]})
@@ -1117,7 +1603,7 @@ def selftest() -> int:
     # 审计日志
     with open(CFG.audit_log, encoding="utf-8") as f:
         recs = [json.loads(x) for x in f]
-    logged = {x["tool"] for x in recs}
+    logged = {x["tool"] for x in recs} & {"write", "edit", "bash"}
     multi_logged = any(x["tool"] == "edit" and x.get("edits") == 3 and x.get("lines") == [1, 5, 7] for x in recs)
     has_exit = any(x["tool"] == "bash" and x.get("command") == "exit 3" and x.get("exit") == 3 for x in recs)
     denied = any(x["tool"] == "bash" and x.get("ok") is False and x.get("cwd") == "/" for x in recs)
@@ -1125,6 +1611,108 @@ def selftest() -> int:
     check("audit log", {"isError": False, "content": [{}]},
           extra=logged == {"write", "edit", "bash"} and has_exit and denied and no_content and multi_logged,
           detail=f"{len(recs)} records, tools={sorted(logged)}")
+
+    # 改完自动检查
+    r = call_tool("write", {"path": "chk/bad.py", "content": "def f(:\n    return 1\n"})
+    t = r["content"][0]["text"]
+    check("check reports python syntax error (file still written)", r,
+          extra="Check found problems" in t and "line 1" in t and os.path.exists(os.path.join(CFG.root, "chk/bad.py")),
+          detail=t.splitlines()[-1][:80])
+    r = call_tool("write", {"path": "chk/good.py", "content": "def f():\n    return 1\n"})
+    check("check passes valid python", r, extra="[Check passed: python syntax" in r["content"][0]["text"])
+    if shutil.which("ruff"):
+        r = call_tool("write", {"path": "chk/undef.py", "content": "def f():\n    return missing_name\n"})
+        check("ruff reports undefined name", r, extra="F821" in r["content"][0]["text"])
+    call_tool("write", {"path": "chk/a.json", "content": '{"a": 1}\n'})
+    r = call_tool("edit", {"path": "chk/a.json", "oldText": '"a": 1', "newText": '"a": 1,'})
+    check("check reports invalid json after edit", r, extra="Check found problems (json)" in r["content"][0]["text"])
+    if shutil.which("node"):
+        r = call_tool("write", {"path": "chk/bad.js", "content": "function f( {\n"})
+        check("node --check reports js syntax error", r, extra="Check found problems (node --check)" in r["content"][0]["text"])
+    r = call_tool("write", {"path": "chk/s.sh", "content": "if then\n"})
+    check("bash -n reports shell syntax error", r, extra="Check found problems (bash -n)" in r["content"][0]["text"])
+    r = call_tool("write", {"path": "chk/notes.txt", "content": "hello\n"})
+    check("no check for unknown file types", r, extra="Check" not in r["content"][0]["text"])
+    CFG.check = False
+    r = call_tool("write", {"path": "chk/bad2.py", "content": "def f(:\n"})
+    check("check can be turned off", r, extra="Check" not in r["content"][0]["text"])
+    CFG.check = True
+
+    # 项目规矩
+    _rules_shown.clear()
+    call_tool("write", {"path": "AGENTS.md", "content": "Always use logging, never print.\n"})
+    call_tool("write", {"path": "proj/CLAUDE.md", "content": "Run tests with make test.\n"})
+    _rules_shown.clear()
+    r = call_tool("read", {"path": "proj/CLAUDE.md"})
+    t = r["content"][0]["text"]
+    check("rules attached on first use (root + nested)", r,
+          extra=len(r["content"]) == 2 and "never print" in t and "make test" in t and t.index("never print") < t.index("make test"))
+    r = call_tool("bash", {"command": "true", "cwd": "proj"})
+    check("rules not repeated", r, extra=len(r["content"]) == 1)
+    time.sleep(0.01)
+    with open(os.path.join(CFG.root, "proj/CLAUDE.md"), "a") as f:
+        f.write("Use pytest.\n")
+    os.utime(os.path.join(CFG.root, "proj/CLAUDE.md"), (time.time() + 5, time.time() + 5))
+    r = call_tool("read", {"path": "proj/CLAUDE.md"})
+    check("changed rules attached again", r, extra=len(r["content"]) == 2 and "pytest" in r["content"][0]["text"]
+          and "never print" not in r["content"][0]["text"])
+    CFG.rules_ttl, _ttl = 0.0, CFG.rules_ttl
+    r = call_tool("bash", {"command": "true"})
+    check("rules re-attached after TTL", r, extra=len(r["content"]) == 2)
+    CFG.rules_ttl = _ttl
+    CFG.rules = False
+    _rules_shown.clear()
+    check("rules can be turned off", call_tool("bash", {"command": "true"}),
+          extra=len(call_tool("bash", {"command": "true"})["content"]) == 1)
+    CFG.rules = True
+    os.unlink(os.path.join(CFG.root, "AGENTS.md"))
+    os.unlink(os.path.join(CFG.root, "proj/CLAUDE.md"))
+
+    # 搜索（Python 后端：临时目录不是 git 仓库；有 rg 时 rg 优先，跳过这组）
+    sd = os.path.join(CFG.root, "srch")
+    for rel, txt in {"app.py": "def compute_total(x):\n    return x\n\nTOTAL = compute_total(1)\n",
+                     "lib/util.py": "# Compute_Total helper\nVALUE = 2\n",
+                     "node_modules/dep/index.js": "compute_total()\n",
+                     "web/main.js": "compute_total(3)\n", ".hidden/x.py": "compute_total\n"}.items():
+        os.makedirs(os.path.dirname(os.path.join(sd, rel)), exist_ok=True)
+        with open(os.path.join(sd, rel), "w", encoding="utf-8") as f:
+            f.write(txt)
+    if not shutil.which("rg"):
+        r = call_tool("search", {"pattern": "compute_total", "path": "srch"})
+        t = r["content"][0]["text"]
+        check("search finds matches, skips node_modules and hidden dirs", r,
+              extra="srch/app.py:1:" in t and "srch/app.py:4:" in t and "web/main.js:1:" in t
+              and "node_modules" not in t and ".hidden" not in t and "util.py" in t, detail=t.splitlines()[0])
+        r = call_tool("search", {"pattern": "Compute_Total", "path": "srch"})
+        check("search smart case", r, extra="util.py" in r["content"][0]["text"] and "app.py" not in r["content"][0]["text"])
+        r = call_tool("search", {"pattern": "compute_total", "path": "srch", "glob": "*.js"})
+        check("search glob", r, extra="main.js" in r["content"][0]["text"] and "app.py" not in r["content"][0]["text"])
+        r = call_tool("search", {"pattern": "compute_total(", "path": "srch", "literal": True, "files_only": True})
+        check("search literal + files_only", r, extra=r["content"][0]["text"].startswith("2 file(s)"))
+        r = call_tool("search", {"pattern": "compute_total", "path": "srch", "max_results": 1})
+        check("search truncation", r, extra="Showing the first 1 results" in r["content"][0]["text"])
+        r = call_tool("search", {"pattern": "TOTAL =", "path": "srch/app.py", "context": 1})
+        check("search context lines", r, extra="srch/app.py-3-" in r["content"][0]["text"] and "srch/app.py:4:" in r["content"][0]["text"])
+        check("search no match", call_tool("search", {"pattern": "zzz_none", "path": "srch"}),
+              extra=True)
+        check("search invalid regex", call_tool("search", {"pattern": "(", "path": "srch"}), True)
+    if shutil.which("git") and not shutil.which("rg"):
+        subprocess.run(["git", "init", "-q", sd], check=True)
+        with open(os.path.join(sd, ".gitignore"), "w") as f:
+            f.write("lib/\n")
+        r = call_tool("search", {"pattern": "total", "path": "srch"})
+        t = r["content"][0]["text"]
+        check("search in git repo uses git grep and respects .gitignore", r,
+              extra="backend: git grep" in t and "srch/app.py:1:" in t and "util.py" not in t
+              and "node_modules" not in t, detail=t.splitlines()[0])
+    CFG.restrict = True
+    check("search respects restrict", call_tool("search", {"pattern": "root", "path": "/etc"}), True)
+    CFG.restrict = False
+    with open(CFG.audit_log, encoding="utf-8") as f:
+        recs2 = [json.loads(x) for x in f]
+    check("read/search audited, check result logged", {"isError": False, "content": [{}]},
+          extra=any(x["tool"] == "search" for x in recs2) and any(x["tool"] == "read" for x in recs2)
+          and any(x.get("check") == "fail" for x in recs2))
 
     print("\nALL PASS" if ok else "\nSOME TESTS FAILED")
     return 0 if ok else 1
@@ -1148,6 +1736,14 @@ def main() -> None:
     ap.add_argument("--shutdown-grace", type=float,
                     default=float(os.environ.get("PI_MCP_SHUTDOWN_GRACE", "30")),
                     help="seconds to wait for running calls after the client disconnects")
+    ap.add_argument("--no-check", action="store_true",
+                    default=os.environ.get("PI_MCP_CHECK", "1").lower() in ("0", "false", "no", "off"),
+                    help="do not check files after write/edit")
+    ap.add_argument("--no-rules", action="store_true",
+                    default=os.environ.get("PI_MCP_RULES", "1").lower() in ("0", "false", "no", "off"),
+                    help="do not attach AGENTS.md / CLAUDE.md project instructions")
+    ap.add_argument("--rules-ttl", type=float, default=float(os.environ.get("PI_MCP_RULES_TTL", "1800")),
+                    help="seconds before the same instruction file is attached again")
     ap.add_argument("--selftest", action="store_true", help="run a local self test and exit")
     a = ap.parse_args()
 
@@ -1166,6 +1762,9 @@ def main() -> None:
     CFG.restrict = a.restrict
     CFG.bash_timeout = a.bash_timeout if a.bash_timeout and a.bash_timeout > 0 else None
     CFG.shell = a.shell
+    CFG.check = not a.no_check
+    CFG.rules = not a.no_rules
+    CFG.rules_ttl = max(0.0, a.rules_ttl)
     _prepare_env()
     _cleanup_logs()
 
