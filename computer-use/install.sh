@@ -57,6 +57,10 @@ if [[ -f "${DEST}/cu_server.py" ]] && ! cmp -s "${SRC_DIR}/cu_server.py" "${DEST
 fi
 cp "${SRC_DIR}/cu_server.py" "${DEST}/cu_server.py"
 chmod +x "${DEST}/cu_server.py"
+# 依赖锁文件：保证每台机器装到同一组经过测试的依赖版本
+if [[ -f "${SRC_DIR}/cu_server.py.lock" ]]; then
+  cp "${SRC_DIR}/cu_server.py.lock" "${DEST}/cu_server.py.lock"
+fi
 say "已安装到 ${DEST}/cu_server.py"
 
 # 4. 预装依赖（mcp、pyobjc、pillow），避免 Quick 首次启动时超时
@@ -67,7 +71,14 @@ if ! "${UV_BIN}" sync --script "${DEST}/cu_server.py" >/dev/null 2>&1; then
 fi
 say "依赖已就绪"
 
-# 5. 生成 Quick 的 MCP 配置
+# 5. 纯逻辑测试（不弹窗、不操作电脑）
+if "${UV_BIN}" run --script "${DEST}/cu_server.py" --test >/dev/null 2>&1; then
+  say "逻辑测试通过"
+else
+  warn "逻辑测试未通过，可运行 ${UV_BIN} run --script ${DEST}/cu_server.py --test 查看详情"
+fi
+
+# 6. 生成 Quick 的 MCP 配置
 UV_DIR="$(dirname "${UV_BIN}")"
 CFG_PATH="${UV_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 cat > "${DEST}/quick-mcp-config.json" <<EOF

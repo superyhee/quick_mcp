@@ -4,7 +4,7 @@
 
 | 目录 | 作用 | 工具 | 依赖 |
 |---|---|---|---|
-| [`computer-use/`](computer-use/) | 看到并操作 Mac 上的原生应用：截图、读取界面元素、鼠标、键盘、菜单、剪贴板 | 15 个（`screenshot`、`get_ui_elements`、`click_element`、`type_text`、`press_key`、`click_menu` ……） | macOS + [uv](https://docs.astral.sh/uv/)（自动安装 mcp、pyobjc、pillow） |
+| [`computer-use/`](computer-use/) | 看到并操作 Mac 上的原生应用：截图（可标号）、读取界面元素、鼠标、键盘、菜单、剪贴板 | 16 个（`screenshot`、`get_ui_elements`、`click_element`、`wait_for`、`type_text`、`click_menu` ……） | macOS + [uv](https://docs.astral.sh/uv/)（自动安装 mcp、pyobjc、pillow） |
 | [`code-agent/`](code-agent/) | Pi 风格的极简编程工具：在项目里读、写、改代码，执行命令 | 4 个（`read`、`write`、`edit`、`bash`） | Python 3.8+ 标准库，零依赖 |
 
 ## 快速开始
