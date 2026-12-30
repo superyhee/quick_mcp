@@ -8,6 +8,7 @@
 | 文件 | 说明 |
 |---|---|
 | `cu_server.py` | MCP 服务主程序（单文件 Python 脚本，依赖由 uv 自动安装） |
+| `cu_server.py.lock` | 依赖锁文件，保证每台机器装到同一组测试过的依赖版本 |
 | `install.sh` | 一键安装脚本 |
 | `README.md` | 本文档 |
 
@@ -71,19 +72,26 @@ chmod +x install.sh
 - 「截一张屏幕截图，告诉我屏幕上有什么」
 - 「打开备忘录，新建一条笔记，写上 hello」
 
-## 提供的工具（15 个）
+## 提供的工具（16 个）
 
-| 工具 | 作用 |
-|---|---|
-| `check_permissions` | 检查或申请辅助功能、屏幕录制、自动化权限 |
-| `screenshot` | 截全屏、指定应用窗口或区域 |
-| `get_ui_elements` | 通过辅助功能接口列出应用里的按钮、输入框等元素 |
-| `click_element` | 按元素直接点击（比坐标点击更稳） |
-| `click` / `move_mouse` / `drag` / `scroll` | 鼠标操作 |
-| `type_text` / `press_key` | 输入文字、按快捷键 |
-| `open_app` / `list_windows` / `click_menu` | 打开或切换应用、列出窗口、点菜单栏 |
-| `clipboard` | 读写剪贴板 |
-| `wait` | 等界面加载 |
+| 工具 | 作用 | 只读 |
+|---|---|---|
+| `check_permissions` | 检查或申请辅助功能、屏幕录制、自动化权限，并显示屏幕、白名单、紧急停止等状态 | ✓ |
+| `screenshot` | 截全屏、指定应用窗口、区域或第 n 块屏幕（`display`）；`mark=true` 时在图上框出可交互元素并编号 | ✓ |
+| `get_ui_elements` | 通过辅助功能接口列出应用里的按钮、输入框等元素 | ✓ |
+| `list_windows` | 列出屏幕上的窗口和当前前台应用 | ✓ |
+| `wait` / `wait_for` | 固定等待；或者等到某个元素出现/消失再继续 | ✓ |
+| `click_element` | 按编号点击元素（比坐标点击更稳），点击前会重新确认元素还在、位置没变 | |
+| `click` / `move_mouse` / `drag` / `scroll` | 鼠标操作 | |
+| `type_text` / `press_key` | 输入文字、按快捷键 | |
+| `open_app` / `click_menu` | 打开或切换应用、点菜单栏 | |
+| `clipboard` | 读写剪贴板 | |
+
+所有工具都带 MCP 标注，Quick 能区分"只是看看"（只读）和"要动手操作"的工具。耗时的操作在后台线程执行，不会卡住其他请求，也可以被 Quick 取消；鼠标键盘类操作会排队依次执行。
+
+**推荐用法：** `screenshot(mark=true)` 截一张带编号的图 → `click_element(编号)` 点击 → `wait_for` 等界面变化，比让模型估坐标准确得多。
+
+**紧急停止：** Quick 操作电脑时，把鼠标甩到**任一屏幕角落**，之后所有鼠标/键盘操作都会被拒绝，直到你把鼠标移开。
 
 ## 可选配置（在 Quick 的 MCP 配置里加环境变量）
 
@@ -91,7 +99,14 @@ chmod +x install.sh
 |---|---|---|
 | `CU_HOME` | `~/QuickComputerUse` | 截图和日志的存放目录 |
 | `CU_MAX_WIDTH` | `1280` | 返回给模型的截图最大宽度，调小可以省 token |
-| `CU_ALLOWED_APPS` | 不限制 | 应用白名单，逗号分隔，如 `备忘录,Keynote,Microsoft Excel`。设置后，前台应用不在名单里时会拒绝鼠标和键盘操作，**推荐在给别人用或者处理敏感数据时设置** |
+| `CU_ALLOWED_APPS` | 不限制 | 应用白名单，逗号分隔，按**应用名或 bundle id 完全匹配**（不区分大小写），如 `备忘录,Keynote,com.microsoft.Excel`。设置后按实际被操作的应用判断：点击/拖拽/滚动看坐标落在哪个应用上，菜单/打开应用看目标应用，输入/按键看当前焦点应用，不在名单里一律拒绝。**推荐在给别人用或者处理敏感数据时设置** |
+| `CU_CLIPBOARD_READ` | 关闭 | 设置了白名单时，默认禁止读取剪贴板（可能有你复制过的密码）；设为 `1` 允许 |
+| `CU_FAILSAFE` | 开启 | 紧急停止：鼠标在屏幕角落时拒绝所有鼠标/键盘操作；设为 `0` 关闭 |
+| `CU_KEEP_SHOTS` | `40` | 保留多少张历史截图；`0` 表示截图不保存到磁盘 |
+| `CU_LOG_MAX_MB` | `5` | `actions.log` 超过多少 MB 轮转为 `actions.log.1` |
+| `CU_PASTE_DELAY_MS` | `500` | `type_text` 粘贴后多久恢复原剪贴板；反应慢的应用粘贴出旧内容时调大 |
+| `CU_AX_TIMEOUT` | `2` | 单次辅助功能查询的超时（秒），避免卡死的应用拖住服务 |
+| `CU_AX_BUDGET` | `8` | 一次读取界面元素的总时长上限（秒），超出时返回已读到的部分 |
 
 ## 常见问题
 
@@ -106,13 +121,15 @@ chmod +x install.sh
 
 **点击、输入没反应**
 - 辅助功能权限没开，或者开完没重启 Quick
-- 设置了 `CU_ALLOWED_APPS`，而当前前台应用不在白名单里
+- 设置了 `CU_ALLOWED_APPS`，而被操作的应用不在白名单里（报错里会写明是哪个应用）。注意 0.2.0 起白名单是**完全匹配**，要写完整的应用名或 bundle id
+- 鼠标停在屏幕角落触发了紧急停止（报错「紧急停止」），把鼠标移开即可
 
 **快捷键或菜单报「不允许发送按键」**
 - 系统设置 → 隐私与安全性 → 自动化 → Amazon Quick 下勾选 System Events
 
-**在终端里自检**
-- `uv run --script ~/QuickComputerUse/cu_server.py --selftest`
+**在终端里测试**
+- 纯逻辑测试（不弹窗、不截图、不操作电脑，安装脚本会自动跑一遍）：`uv run --script ~/QuickComputerUse/cu_server.py --test`
+- 权限和截图自检（会触发权限弹窗、真实截一张图）：`uv run --script ~/QuickComputerUse/cu_server.py --selftest`
 - 注意：从终端运行时，系统检查的是**终端**的权限，结果和 Quick 里的不一样，只适合排查依赖和截图功能
 
 **日志在哪里**
@@ -129,4 +146,18 @@ chmod +x install.sh
 这个服务可以控制你的鼠标和键盘，也能截取屏幕上的任何内容。截图会保存在本机 `~/QuickComputerUse/screenshots/`。建议：
 - 用 `CU_ALLOWED_APPS` 限制可操作的应用
 - 在 Quick 操作电脑的时候不要同时处理密码、密钥等敏感信息
-- 定期清理 `screenshots/` 目录
+- 定期清理 `screenshots/` 目录，或者设置 `CU_KEEP_SHOTS=0` 让截图不落盘
+- `type_text` 临时放进剪贴板的文字带有「临时/隐藏」标记，剪贴板管理工具（如 Paste、Maccy）不会记录；`actions.log` 只记录输入了多少个字符，不记录内容
+
+## 更新记录
+
+- **0.2.0**
+  - 修复：服务读到的「前台应用」一直停留在启动时的值（白名单判断因此不可靠），改为每次调用时实时获取
+  - 修复：`type_text` 会清掉剪贴板里的图片、富文本；现在完整保存并恢复所有类型，期间你复制了新内容时不覆盖
+  - 修复：任何工具执行时整个服务卡住、无法取消；改为异步执行
+  - 修复：白名单可被 `click_menu`、`open_app`、`clipboard` 和坐标点击绕过；改为按实际被操作的应用判断，并改为完全匹配
+  - 修复：`click_element` 不校验元素是否还在、位置是否变化
+  - 修复：辅助功能查询没有超时
+  - 新增：`screenshot(mark=true)` 截图标号、`screenshot(display=n)` 多屏截图、`wait_for`、紧急停止、工具只读标注、`CU_KEEP_SHOTS` 等配置、日志轮转、依赖锁文件、`--test` 纯逻辑测试（42 项）
+  - 多屏截图按 macOS 接口实现，目前只在单屏 Mac 上测试过
+- **0.1.0** 初始版本
