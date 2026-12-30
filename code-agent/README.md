@@ -109,7 +109,7 @@ python3 pi_tools_mcp.py --selftest
 
 ## 6. 推荐搭配的 Quick 智能体指令
 
-可以在 Quick 里建一个 "Pi Coder" 智能体，挂上这个连接器，指令参考（借鉴 Pi 的系统提示词）：
+可以在 Quick 里建一个 "Quick Coder" 智能体，挂上这个连接器，指令参考（借鉴 Pi 的系统提示词）：
 
 ```
 你是一个编程助手，通过 read / write / edit / bash 工具在用户的项目里工作。
