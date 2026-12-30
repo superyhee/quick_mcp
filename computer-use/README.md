@@ -76,7 +76,7 @@ chmod +x install.sh
 - 「截一张屏幕截图，告诉我屏幕上有什么」
 - 「打开备忘录，新建一条笔记，写上 hello」
 
-## 提供的工具（16 个）
+## 提供的工具（17 个）
 
 | 工具 | 作用 | 只读 |
 |---|---|---|
@@ -90,8 +90,20 @@ chmod +x install.sh
 | `type_text` / `press_key` | 输入文字、按快捷键 | |
 | `open_app` / `click_menu` | 打开或切换应用、点菜单栏 | |
 | `clipboard` | 读写剪贴板 | |
+| `run_actions` | 一次调用按顺序执行多个动作（最多 30 步），任何一步失败就停下，并报告是第几步、原因和每步耗时 | |
 
 所有工具都带 MCP 标注，Quick 能区分"只是看看"（只读）和"要动手操作"的工具。耗时的操作在后台线程执行，不会卡住其他请求，也可以被 Quick 取消；鼠标键盘类操作会排队依次执行。
+
+**少调用几次更快：** 每次工具调用都要等模型推理一轮（通常好几秒），比工具本身慢得多。已经知道接下来几步时，用 `run_actions` 一次发出去；动作工具都支持 `observe` 参数（`elements` 最省 token，`marks` 带编号截图，`screenshot` 普通截图），执行完直接返回界面状态，不用再单独截图。
+
+```json
+{"actions": [
+  {"action": "click_element", "index": 3},
+  {"action": "type_text", "text": "季度汇报"},
+  {"action": "press_key", "keys": "return"},
+  {"action": "wait_for", "text": "已保存", "timeout_ms": 5000}
+], "observe": "elements"}
+```
 
 **推荐用法：** `screenshot(mark=true)` 截一张带编号的图 → `click_element(编号)` 点击 → `wait_for` 等界面变化，比让模型估坐标准确得多。
 
@@ -108,7 +120,12 @@ chmod +x install.sh
 | `CU_FAILSAFE` | 开启 | 紧急停止：鼠标在屏幕角落时拒绝所有鼠标/键盘操作；设为 `0` 关闭 |
 | `CU_KEEP_SHOTS` | `40` | 保留多少张历史截图；`0` 表示截图不保存到磁盘 |
 | `CU_LOG_MAX_MB` | `5` | `actions.log` 超过多少 MB 轮转为 `actions.log.1` |
-| `CU_PASTE_DELAY_MS` | `500` | `type_text` 粘贴后多久恢复原剪贴板；反应慢的应用粘贴出旧内容时调大 |
+| `CU_PASTE_DELAY_MS` | `500` | `type_text` 粘贴后最多等多久再恢复原剪贴板。能读到输入框内容的应用，内容一变就马上恢复；读不到的（部分 Electron、Office 画布）按这个时间等。反应慢的应用粘贴出旧内容时调大 |
+| `CU_INPROC_APPLESCRIPT` | 开启 | 按键、粘贴、菜单的 AppleScript 在本进程内执行（预编译缓存，启动时后台预热），权限不足时自动回退 `osascript`；设为 `0` 一律用 `osascript` |
+| `CU_INPROC_CAPTURE` | 开启 | 截图在本进程内完成，不可用时自动回退 `screencapture`；设为 `0` 一律用 `screencapture` |
+| `CU_JPEG_QUALITY` | `72` | 返回给模型的截图 JPEG 质量；和 `CU_MAX_WIDTH=1024` 一起调小能让图片更小、模型看图更快 |
+| `CU_OBSERVE_DELAY_MS` | `300` | `observe` 截图或读元素前，等界面刷新的时间 |
+| `CU_OPEN_APP_TIMEOUT` | `5` | `open_app` 最多等应用切到前台的秒数，切过去就立即返回 |
 | `CU_AX_TIMEOUT` | `2` | 单次辅助功能查询的超时（秒），避免卡死的应用拖住服务 |
 | `CU_AX_BUDGET` | `8` | 一次读取界面元素的总时长上限（秒），超出时返回已读到的部分 |
 
@@ -155,6 +172,14 @@ chmod +x install.sh
 
 ## 更新记录
 
+- **0.3.0** 提速（同一台 Mac 上实测，旧 0.2.1 → 新）
+  - 全屏截图 345 → 93ms；窗口截图加编号 288 → 141ms（进程内截取 + 更快的缩放）
+  - `press_key` 230 → 23ms；中文 `type_text` 816 → 87ms（AppleScript 进程内执行并缓存、启动时预热；粘贴确认后马上恢复剪贴板；粘贴和回车合并成一次）
+  - `open_app`（应用已在运行）1149 → 324ms（切到前台就返回，不再固定等 1 秒；超时会明确提示，不假装成功）
+  - 输入→回车→输入→等待→看界面这一串：5 次调用 1965ms → `run_actions` 1 次调用 570ms，还省掉 4 轮模型推理
+  - 新增 `run_actions` 批量执行、动作工具的 `observe` 参数
+  - 新增配置 `CU_INPROC_APPLESCRIPT`、`CU_INPROC_CAPTURE`、`CU_JPEG_QUALITY`、`CU_OBSERVE_DELAY_MS`、`CU_OPEN_APP_TIMEOUT`；`check_permissions` 显示提速相关状态
+  - `--test` 纯逻辑测试扩充到 73 项
 - **0.2.1**
   - 修复：元素自身没有文字时（如 Finder 侧边栏的行、只有图标的按钮），名称为空；现在从子元素取文字，编号图例和 `text` 过滤都能用
 - **0.2.0**
