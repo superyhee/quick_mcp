@@ -33,15 +33,19 @@ python3 pi_tools_mcp.py --selftest     # 最后一行应为 ALL PASS
 
 ## Quick 配置示例
 
-两个服务一起配置时的 JSON（把 `<你>` 和路径换成自己的，命令要写**绝对路径**）：
+两个服务一起配置时的 JSON（把 `<你>` 和路径换成自己的，命令要写**绝对路径**）。这里两个服务都**直接运行仓库里的文件**，以后 `git pull` 之后在 Quick 里重启连接器就是新版；截图和日志仍然放在 `~/QuickComputerUse/`：
 
 ```json
 {
   "mcpServers": {
     "computer-use": {
       "command": "/Users/<你>/.local/bin/uv",
-      "args": ["run", "--script", "/Users/<你>/QuickComputerUse/cu_server.py"],
-      "env": { "PATH": "/Users/<你>/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+      "args": ["run", "--script", "/Users/<你>/quick_mcp/computer-use/cu_server.py"],
+      "env": {
+        "PATH": "/Users/<你>/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "CU_KEEP_SHOTS": "5",
+        "CU_ALLOWED_APPS": "Microsoft PowerPoint,Microsoft Excel,Finder"
+      }
     },
     "code-agent": {
       "command": "/opt/homebrew/bin/python3",
@@ -51,6 +55,8 @@ python3 pi_tools_mcp.py --selftest     # 最后一行应为 ALL PASS
   }
 }
 ```
+
+改了 Quick 的配置以后，到 **Customize → Connectors** 把对应连接器关掉再打开。直接运行仓库文件前，先用 Quick 配置里的那个 uv 预装一次依赖，避免首次启动超时：`uv sync --script ~/quick_mcp/computer-use/cu_server.py`。
 
 ## 安全提示
 

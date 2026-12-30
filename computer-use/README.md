@@ -39,7 +39,11 @@ chmod +x install.sh
 
 ## 第 2 步：在 Quick 里添加 MCP 服务
 
-打开 Quick 桌面端 → **Customize → Connectors**，添加一个本地连接器（本地 MCP 服务，stdio 类型），按安装脚本最后打印的内容填写：
+打开 Quick 桌面端 → **Customize → Connectors**，添加一个本地连接器（本地 MCP 服务，stdio 类型），按安装脚本最后打印的内容填写。
+
+> 如果你是 `git clone` 下来的仓库，也可以不复制，参数直接写仓库里的 `cu_server.py`（例如 `run --script /Users/<你>/quick_mcp/computer-use/cu_server.py`），这样 `git pull` 后重启连接器就是新版。
+
+
 
 | 字段 | 填写内容（示例，以脚本输出为准） |
 |---|---|
