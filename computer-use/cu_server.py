@@ -73,7 +73,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 # ---------------------------------------------------------------- 配置
@@ -108,6 +108,7 @@ JPEG_QUALITY = int(min(95, max(30, _env_num("CU_JPEG_QUALITY", 72))))
 OBSERVE_DELAY = max(0.0, _env_num("CU_OBSERVE_DELAY_MS", 300) / 1000)
 OPEN_APP_TIMEOUT = max(0.5, _env_num("CU_OPEN_APP_TIMEOUT", 5))
 BATCH_MAX = 30
+BATCH_MAX_SHOTS = 5                # run_actions 一批里最多截几张图
 CORNER = 3.0                       # 紧急停止的角落判定范围（点）
 for _d in (SHOT_DIR, LOG_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -258,6 +259,63 @@ def _windows() -> list:
         Quartz.kCGNullWindowID) or [])
 
 
+_MIN_WIN_W, _MIN_WIN_H = 200, 120     # 小于这个尺寸的窗口（标题栏条、悬浮小窗）不当作主窗口
+
+
+def _win_size(w) -> tuple:
+    b = w.get("kCGWindowBounds") or {}
+    return float(b.get("Width", 0)), float(b.get("Height", 0))
+
+
+def _app_windows(ra=None, app: str = "") -> list:
+    """屏幕上属于某个应用的普通窗口（第 0 层、不透明），从前到后。
+    ra 给定时按进程号匹配，这样中文名、英文名、bundle id 都能对上；否则按窗口所属程序名包含 app 匹配。"""
+    pid = ra.processIdentifier() if ra is not None else None
+    out = []
+    for w in _windows():
+        if w.get("kCGWindowLayer", 0) != 0 or w.get("kCGWindowAlpha", 1) <= 0:
+            continue
+        if pid is not None:
+            if w.get("kCGWindowOwnerPID") != pid:
+                continue
+        elif app and app.lower() not in str(w.get("kCGWindowOwnerName", "") or "").lower():
+            continue
+        out.append(w)
+    return out
+
+
+def _visible_windows(ra) -> list:
+    """应用在屏幕上的主窗口（排除标题栏条之类的小窗口）"""
+    return [w for w in _app_windows(ra) if _win_size(w)[0] >= _MIN_WIN_W and _win_size(w)[1] >= _MIN_WIN_H]
+
+
+def _pick_window(app: str, window_title: str = ""):
+    """返回 (窗口信息, NSRunningApplication)。找不到时报错并说明原因和下一步。"""
+    ra = _find_app(app) if app else None
+    if app:
+        cand = _app_windows(ra, app) if ra is not None else _app_windows(None, app)
+        if ra is None and not cand:
+            raise RuntimeError(f"没有找到正在运行的应用「{app}」。先用 open_app 打开它，或用 list_windows 查看应用名")
+    else:
+        cand = _app_windows()
+    if window_title:
+        titled = [w for w in cand if window_title.lower() in str(w.get("kCGWindowName", "") or "").lower()]
+        if not titled:
+            names = sorted({str(w.get("kCGWindowName", "") or "") for w in cand} - {""})
+            where = f"「{_app_name(ra) or app}」的窗口里" if app else "屏幕上"
+            raise RuntimeError(f"{where}没有标题包含「{window_title}」的窗口" + (f"，现有标题: {names}" if names else ""))
+        cand = titled
+    if not cand:
+        name = _app_name(ra) or app
+        raise RuntimeError(f"「{name}」在运行，但当前屏幕上没有它的窗口（可能已关闭到后台、最小化、隐藏，或在其他桌面）。"
+                           f"先调用 open_app(\"{app}\") 把窗口叫出来，再截图")
+    big = [w for w in cand if _win_size(w)[0] >= _MIN_WIN_W and _win_size(w)[1] >= _MIN_WIN_H] or cand
+    w = max(big, key=lambda w: (_win_size(w)[0] * _win_size(w)[1], bool(w.get("kCGWindowName"))))
+    if ra is None:
+        ra = _app_by_pid(w.get("kCGWindowOwnerPID", 0))
+    return w, ra
+
+
 def _app_by_pid(pid):
     try:
         return NSRunningApplication.runningApplicationWithProcessIdentifier_(int(pid))
@@ -318,7 +376,14 @@ def _app_keys(ra) -> set:
 
 
 def _is_allowed(ra) -> bool:
-    return not ALLOWED or bool(_app_keys(ra) & ALLOWED)
+    if not ALLOWED:
+        return True
+    if _app_keys(ra) & ALLOWED:
+        return True
+    try:
+        return bool(_app_aliases(ra) & ALLOWED)       # 白名单里写中文名「飞书」也能放行 Feishu
+    except Exception:
+        return False
 
 
 def _deny(action: str, who: str) -> None:
@@ -399,15 +464,82 @@ def _to_points(x: float, y: float, space: str) -> tuple[float, float]:
     return ox + float(x) * f, oy + float(y) * f
 
 
+_ALIAS_CACHE: dict = {}
+_ALIAS_LOCK = threading.Lock()
+
+
+def _norm_name(name: str) -> str:
+    n = (name or "").strip().lower()
+    return n[:-4] if n.endswith(".app") else n
+
+
+def _bundle_aliases(path: str) -> set:
+    """一个 .app 在各语言下的名称：Info.plist 里的 CFBundleName/CFBundleDisplayName，加上各 .lproj/InfoPlist.strings
+    和 InfoPlist.loctable 里的本地化名。系统语言是英文时，飞书报告的名字是 Feishu，「飞书」只写在中文本地化文件里。"""
+    with _ALIAS_LOCK:
+        if path in _ALIAS_CACHE:
+            return _ALIAS_CACHE[path]
+    names = set()
+    try:
+        from Foundation import NSDictionary
+        res = os.path.join(path, "Contents", "Resources")
+
+        def add(d):
+            if d is None:
+                return
+            for k in ("CFBundleDisplayName", "CFBundleName"):
+                v = d.get(k)
+                if isinstance(v, str) and v.strip():
+                    names.add(_norm_name(v))
+        add(NSDictionary.dictionaryWithContentsOfFile_(os.path.join(path, "Contents", "Info.plist")))
+        if os.path.isdir(res):
+            for entry in os.listdir(res):
+                if entry.endswith(".lproj"):
+                    f = os.path.join(res, entry, "InfoPlist.strings")
+                    if os.path.isfile(f):
+                        add(NSDictionary.dictionaryWithContentsOfFile_(f))
+            lt = os.path.join(res, "InfoPlist.loctable")
+            if os.path.isfile(lt):
+                d = NSDictionary.dictionaryWithContentsOfFile_(lt) or {}
+                for loc in d.keys():
+                    add(d.get(loc))
+    except Exception:
+        pass
+    names.discard("")
+    with _ALIAS_LOCK:
+        _ALIAS_CACHE[path] = names
+    return names
+
+
+def _app_aliases(ra) -> set:
+    """应用的所有可用名称：当前显示名、bundle id、.app 文件名、各语言本地化名（小写）"""
+    keys = {_norm_name(k) for k in _app_keys(ra)}
+    try:
+        url = ra.bundleURL()
+        if url is not None:
+            keys.add(_norm_name(str(url.lastPathComponent())))
+            keys |= _bundle_aliases(str(url.path()))
+    except Exception:
+        pass
+    keys.discard("")
+    return keys
+
+
 def _find_app(name: str):
-    """按名称（模糊）找正在运行的应用，返回 NSRunningApplication"""
+    """按名称找正在运行的应用，返回 NSRunningApplication。
+    依次匹配：显示名/bundle id 完全一致 → 任一语言的本地化名或 .app 文件名完全一致（如「飞书」「Lark」）
+    → 显示名包含 name。每一步都优先普通应用，避免匹配到「Lark Helper」这类辅助进程。"""
     if not name:
         return _frontmost_app()
     _pump()
-    n = name.lower()
+    n = _norm_name(name)
     apps = [a for a in NSWorkspace.sharedWorkspace().runningApplications() if a.localizedName()]
+    apps.sort(key=lambda a: a.activationPolicy() != 0)        # 普通应用（有程序坞图标）排前面
     for a in apps:
-        if str(a.localizedName()).lower() == n or str(a.bundleIdentifier() or "").lower() == n:
+        if _norm_name(str(a.localizedName())) == n or str(a.bundleIdentifier() or "").lower() == n:
+            return a
+    for a in apps:
+        if a.activationPolicy() == 0 and n in _app_aliases(a):
             return a
     for a in apps:
         if n in str(a.localizedName()).lower():
@@ -417,20 +549,13 @@ def _find_app(name: str):
 
 
 def _app_matches(ra, name: str) -> bool:
-    """应用是否就是 name：比较显示名、bundle id、.app 文件名（不区分大小写）"""
+    """应用是否就是 name：比较显示名、bundle id、.app 文件名、各语言本地化名（不区分大小写）"""
     if ra is None or not name:
         return False
-    n = name.strip().lower()
-    n = n[:-4] if n.endswith(".app") else n
-    keys = _app_keys(ra)
-    try:
-        url = ra.bundleURL()
-        if url is not None:
-            f = str(url.lastPathComponent()).lower()
-            keys.add(f[:-4] if f.endswith(".app") else f)
-    except Exception:
-        pass
-    return n in keys
+    n = _norm_name(name)
+    if n in {_norm_name(k) for k in _app_keys(ra)}:
+        return True
+    return n in _app_aliases(ra)
 
 
 # ---------------------------------------------------------------- 鼠标
@@ -932,24 +1057,11 @@ def screenshot(app: str = "", window_title: str = "", region: list[float] | None
     mark_app = app
     win_id, rect, sc_args = None, None, []
     if app or window_title:
-        cand = []
-        for w in _windows():
-            owner = str(w.get("kCGWindowOwnerName", "") or "")
-            title = str(w.get("kCGWindowName", "") or "")
-            if w.get("kCGWindowLayer", 0) != 0:
-                continue
-            if app and app.lower() not in owner.lower():
-                continue
-            if window_title and window_title.lower() not in title.lower():
-                continue
-            cand.append(w)
-        if not cand:
-            raise RuntimeError("没找到匹配的窗口，可先用 list_windows 查看")
-        w = cand[0]
+        w, ra = _pick_window(app, window_title)
         bd = w["kCGWindowBounds"]
         origin, width_pts = (float(bd["X"]), float(bd["Y"])), float(bd["Width"])
         target = f'{w.get("kCGWindowOwnerName")} - {w.get("kCGWindowName")}'
-        mark_app = mark_app or str(w.get("kCGWindowOwnerName", ""))
+        mark_app = _app_name(ra) or mark_app or str(w.get("kCGWindowOwnerName", ""))
         win_id = int(w["kCGWindowNumber"])
         sc_args = ["-o", "-l", str(win_id)]
     elif region:
@@ -1180,11 +1292,71 @@ def press_key(keys: str) -> str:
     return f"已按下 {keys}"
 
 
+def _wait_windows(ra, timeout: float) -> bool:
+    t0 = time.monotonic()
+    while True:
+        if _visible_windows(ra):
+            return True
+        if time.monotonic() - t0 >= timeout:
+            return False
+        time.sleep(0.05)
+
+
+def _dock_item(ra):
+    """程序坞里这个应用的图标（无障碍元素）"""
+    dock = next((a for a in NSWorkspace.sharedWorkspace().runningApplications()
+                 if str(a.bundleIdentifier() or "") == "com.apple.dock"), None)
+    if dock is None:
+        return None
+    root = AS.AXUIElementCreateApplication(dock.processIdentifier())
+    for lst in (_ax(root, "AXChildren") or []):
+        for it in (_ax(lst, "AXChildren") or []):
+            t = _ax(it, "AXTitle")
+            if t and _app_matches(ra, str(t)):
+                return it
+    return None
+
+
+def _reopen_windows(ra) -> str:
+    """应用在运行但没有可见窗口时，依次尝试：取消隐藏 → 恢复最小化窗口 → 点程序坞图标（等同用户点击，
+    会让应用重新打开关闭的主窗口）→ 激活全部窗口。返回奏效的方式，都不行返回空字符串。"""
+    try:
+        if ra.isHidden():
+            ra.unhide()
+            if _wait_windows(ra, 1.0):
+                return "取消隐藏"
+    except Exception:
+        pass
+    try:
+        app_el = AS.AXUIElementCreateApplication(ra.processIdentifier())
+        mins = [w for w in (_ax(app_el, "AXWindows") or []) if _ax(w, "AXMinimized")]
+        for w in mins:
+            AS.AXUIElementSetAttributeValue(w, "AXMinimized", False)
+        if mins and _wait_windows(ra, 1.5):
+            return "恢复最小化的窗口"
+    except Exception:
+        pass
+    try:
+        it = _dock_item(ra)
+        if it is not None and AS.AXUIElementPerformAction(it, "AXPress") == 0 and _wait_windows(ra, 2.5):
+            return "点击程序坞图标"
+    except Exception:
+        pass
+    try:
+        ra.activateWithOptions_((1 << 0) | (1 << 1))     # 激活全部窗口 + 忽略其他应用
+        if _wait_windows(ra, 1.0):
+            return "激活全部窗口"
+    except Exception:
+        pass
+    return ""
+
+
 @_tool("打开应用", observable=True)
 def open_app(name: str) -> str:
-    """启动应用并切到前台（已运行则直接激活）。中文/英文应用名均可，如 "备忘录"、"Notes"、"Microsoft Excel"。"""
+    """启动应用并切到前台（已运行则直接激活）。中文/英文应用名均可，如 "备忘录"、"Notes"、"Microsoft Excel"。
+    应用在运行但窗口已关闭（如飞书点了关闭只是收到后台）、最小化或隐藏时，会把窗口叫回来。"""
     _failsafe()
-    if ALLOWED and name.strip().lower() not in ALLOWED:
+    if ALLOWED and _norm_name(name) not in ALLOWED:
         ra = _find_app(name)
         if not (ra is not None and _is_allowed(ra)):
             _deny("open_app", name)
@@ -1199,39 +1371,60 @@ def open_app(name: str) -> str:
         ra.activateWithOptions_(1 << 1)
     # 不再固定等 1 秒：应用切到前台（名称匹配，或前台换成了别的应用）就返回，最多等 OPEN_APP_TIMEOUT
     t0 = time.monotonic()
-    ok, fr = False, None
+    ok, fr, ra = False, None, None
     while time.monotonic() - t0 < OPEN_APP_TIMEOUT:
         fr = _frontmost_app()
         pid = fr.processIdentifier() if fr is not None else None
         if _app_matches(fr, name) or (pid is not None and pid != before_pid and time.monotonic() - t0 > 0.1):
             ok = True
             break
+        if time.monotonic() - t0 > 0.8:
+            # 应用已在运行却一直不出来，多半是窗口关掉了：open -a 不会重新打开它，不用干等到超时
+            ra = _find_app(name)
+            if ra is not None and not _visible_windows(ra):
+                break
         time.sleep(0.05)
+    if ra is None:
+        ra = fr if _app_matches(fr, name) else _find_app(name)
+    reopened = ""
+    if ra is not None and not _visible_windows(ra):
+        reopened = _reopen_windows(ra)
+        if reopened:
+            fr = _frontmost_app()
+            ok = True
+    has_win = ra is not None and bool(_visible_windows(ra))
     if ok:
         time.sleep(0.15)                       # 等窗口激活、拿到键盘焦点
     waited = round((time.monotonic() - t0) * 1000)
-    _log("open_app", name=name, waited_ms=waited, ok=ok)
+    _log("open_app", name=name, waited_ms=waited, ok=ok, reopened=reopened, windows=has_win)
     front = _app_name(fr) or _frontmost_name()
     if not ok:
         return f"已请求打开 {name}，但 {OPEN_APP_TIMEOUT:g} 秒内没有切到前台（当前前台: {front}），请截图确认"
-    return f"已打开/激活 {name}，当前前台: {front}（{waited}ms）"
+    if ra is not None and not has_win:
+        return (f"已激活 {name}，但它没有可见窗口（可能是只在菜单栏的应用，或窗口在其他桌面），"
+                f"当前前台: {front}（{waited}ms）")
+    note = f"，窗口原本是关着的，已通过{reopened}叫回来" if reopened else ""
+    return f"已打开/激活 {name}，当前前台: {front}（{waited}ms{note}）"
 
 
 @_tool("列出窗口", readonly=True)
 def list_windows(app: str = "") -> str:
     """列出屏幕上可见窗口（应用、标题、位置大小 points）。"""
     rows = []
-    for w in _windows():
+    ra = _find_app(app) if app else None
+    for w in (_app_windows(ra, app) if app else _windows()):
         if w.get("kCGWindowLayer", 0) != 0:
             continue
         owner = str(w.get("kCGWindowOwnerName", "") or "")
-        if app and app.lower() not in owner.lower():
-            continue
         b = w["kCGWindowBounds"]
         rows.append({"app": owner, "title": str(w.get("kCGWindowName", "") or ""),
                      "id": int(w["kCGWindowNumber"]),
                      "bounds": [b["X"], b["Y"], b["Width"], b["Height"]]})
-    return json.dumps({"frontmost": _frontmost_name(), "windows": rows}, ensure_ascii=False)
+    res = {"frontmost": _frontmost_name(), "windows": rows}
+    if app and not rows:
+        res["note"] = (f"「{_app_name(ra)}」在运行，但屏幕上没有它的窗口，可用 open_app 叫出来" if ra is not None
+                       else f"没有找到正在运行的应用「{app}」")
+    return json.dumps(res, ensure_ascii=False)
 
 
 @_tool("点击菜单", destructive=True, observable=True)
@@ -1329,7 +1522,7 @@ async def wait_for(text: str = "", role: str = "", app: str = "", gone: bool = F
 _BATCH_FUNCS = {
     "click": click, "click_element": click_element, "move_mouse": move_mouse, "drag": drag, "scroll": scroll,
     "type_text": type_text, "press_key": press_key, "open_app": open_app, "click_menu": click_menu,
-    "get_ui_elements": get_ui_elements, "wait": _wait_sync, "wait_for": _wait_for_sync,
+    "get_ui_elements": get_ui_elements, "wait": _wait_sync, "wait_for": _wait_for_sync, "screenshot": screenshot,
 }
 
 
@@ -1367,7 +1560,10 @@ def _run_actions(actions, observe: str, stop) -> list:
         except TypeError as e:
             raise ValueError(f"第 {i} 步（{name}）参数不对: {e}")
         plan.append((name, fn, args))
-    results, t0, status = [], time.monotonic(), "ok"
+    n_shots = sum(1 for n, _, _ in plan if n == "screenshot")
+    if n_shots > BATCH_MAX_SHOTS:
+        raise ValueError(f"一批里最多截 {BATCH_MAX_SHOTS} 张图，当前 {n_shots} 张，请拆成几批")
+    results, t0, status, shots = [], time.monotonic(), "ok", []
     for i, (name, fn, args) in enumerate(plan, 1):
         if stop.is_set():
             status = "cancelled"
@@ -1376,8 +1572,11 @@ def _run_actions(actions, observe: str, stop) -> list:
         try:
             kw = dict(args, _stop=stop) if fn in (_wait_sync, _wait_for_sync) else args
             r = fn(**kw)
+            if name == "screenshot":               # 图片放到最后统一返回，结果里只留元信息
+                shots.append((i, r[0], list(r[1:])))
+                r = r[0]
             results.append({"step": i, "action": name, "ok": True, "ms": round((time.monotonic() - ts) * 1000),
-                            "result": _short(r, 6000 if name in ("get_ui_elements", "wait_for") else 1500)})
+                            "result": _short(r, 6000 if name in ("get_ui_elements", "wait_for", "screenshot") else 1500)})
         except Exception as e:
             results.append({"step": i, "action": name, "ok": False, "ms": round((time.monotonic() - ts) * 1000),
                             "error": f"{type(e).__name__}: {e}"[:600]})
@@ -1391,6 +1590,10 @@ def _run_actions(actions, observe: str, stop) -> list:
     _log("run_actions", steps=len(plan), done=done, status=status, ms=summary["elapsed_ms"],
          actions=[n for n, _, _ in plan])
     out = [json.dumps(summary, ensure_ascii=False)]
+    for i, meta, imgs in shots:
+        if imgs:
+            out.append(f"第 {i} 步截图")
+            out.extend(imgs)
     if obs and status != "cancelled":
         out += _observe(obs)                      # 失败时也看一眼界面，方便判断原因
     return out
@@ -1403,7 +1606,7 @@ async def run_actions(actions: list[dict], observe: str = "") -> list:
     [{"action": "click_element", "index": 3}, {"action": "type_text", "text": "季度汇报"},
      {"action": "press_key", "keys": "return"}, {"action": "wait_for", "text": "已保存", "timeout_ms": 5000}]
     可用的 action：click、click_element、move_mouse、drag、scroll、type_text、press_key、open_app、click_menu、
-    get_ui_elements、wait、wait_for。最多 30 步；执行前先检查全部步骤，任何一步出错就停下，后面的步骤不执行，
+    get_ui_elements、wait、wait_for、screenshot。最多 30 步，其中截图最多 5 张（翻聊天记录、长文档时可以「滚动 → 截图」交替排在一批里）；执行前先检查全部步骤，任何一步出错就停下，后面的步骤不执行，
     结果里会写明第几步失败、原因和每步耗时。白名单、紧急停止对每一步照常生效。
     observe="elements" / "marks" / "screenshot"：全部执行完后直接返回界面状态。"""
     stop = threading.Event()
@@ -1629,7 +1832,7 @@ def _unit_tests() -> int:
         seq["n"] += 1
         return App2("AWS Quick", "com.amazon.quick", 1) if seq["n"] <= 3 else App2("TextEdit", "com.apple.TextEdit", 7)
     with patch(_run=lambda cmd, timeout=20: "", _frontmost_app=front, ALLOWED=set(), _log=lambda *a, **k: None,
-               _mouse_pos=lambda: (500.0, 400.0)):
+               _mouse_pos=lambda: (500.0, 400.0), _visible_windows=lambda ra: [{}]):
         t0 = time.monotonic(); r = open_app("TextEdit"); el = time.monotonic() - t0
         check("open_app 切到前台就返回（不再固定等 1 秒）", el < 0.6 and "TextEdit" in r, f"{el:.2f}s {r}")
     with patch(_run=lambda cmd, timeout=20: "", _frontmost_app=lambda: App2("AWS Quick", "com.amazon.quick", 1),
@@ -1692,6 +1895,78 @@ def _unit_tests() -> int:
               f"{el:.2f}s")
     finally:
         pb2.releaseGlobally()
+
+    # 应用别名：读取 .app 各语言的本地化名
+    with tempfile.TemporaryDirectory() as td:
+        app_dir = Path(td) / "Lark.app" / "Contents"
+        (app_dir / "Resources" / "zh_CN.lproj").mkdir(parents=True)
+        (app_dir / "Resources" / "en.lproj").mkdir(parents=True)
+        (app_dir / "Info.plist").write_text('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                                             '<key>CFBundleDisplayName</key><string>Lark</string></dict></plist>')
+        (app_dir / "Resources" / "zh_CN.lproj" / "InfoPlist.strings").write_text('"CFBundleDisplayName" = "飞书";\n', "utf-16")
+        (app_dir / "Resources" / "en.lproj" / "InfoPlist.strings").write_text('"CFBundleName" = "Feishu";\n', "utf-8")
+        al = _bundle_aliases(str(Path(td) / "Lark.app"))
+        check("读取各语言的本地化名（中文「飞书」、英文 Feishu、Info.plist 里的 Lark）", {"飞书", "feishu", "lark"} <= al, sorted(al))
+
+    # 截图找窗口：按进程匹配、优先主窗口、说清原因
+    feishu, other = FakeApp("Feishu", "com.electron.lark", 9), FakeApp("Finder", "com.apple.finder", 5)
+
+    def win(pid, owner, title, w, h, n):
+        return {"kCGWindowOwnerPID": pid, "kCGWindowOwnerName": owner, "kCGWindowName": title, "kCGWindowLayer": 0,
+                "kCGWindowAlpha": 1.0, "kCGWindowNumber": n, "kCGWindowBounds": {"X": 0, "Y": 0, "Width": w, "Height": h}}
+    wins = [win(9, "Feishu", "", 1512, 33, 1), win(9, "Feishu", "", 1274, 878, 2), win(9, "Feishu", "飞书", 1274, 878, 3),
+            win(5, "Finder", "下载", 900, 500, 4)]
+    names = {"feishu": feishu, "飞书": feishu, "lark": feishu, "com.electron.lark": feishu, "finder": other}
+    with patch(_windows=lambda: wins, _find_app=lambda n: names.get(n.lower()), _app_by_pid=lambda pid: None):
+        w, ra = _pick_window("飞书")
+        check("中文名「飞书」也能找到飞书的窗口", ra is feishu and w["kCGWindowNumber"] == 3, w["kCGWindowNumber"])
+        check("bundle id / 英文别名也能匹配", _pick_window("com.electron.lark")[0]["kCGWindowNumber"] == 3
+              and _pick_window("Lark")[0]["kCGWindowNumber"] == 3)
+        check("不会选中 1512×33 的细长条窗口", _pick_window("Feishu")[0]["kCGWindowBounds"]["Height"] == 878)
+        check("按标题找窗口", _pick_window("Finder", "下载")[0]["kCGWindowNumber"] == 4)
+        check("标题对不上 → 报错并列出现有标题", raises(lambda: _pick_window("Feishu", "日历"), RuntimeError, "飞书"))
+        check("应用没运行 → 说明没运行", raises(lambda: _pick_window("Keynote"), RuntimeError, "没有找到正在运行"))
+        lw = json.loads(list_windows("飞书"))
+        check("list_windows 也认中文名", len(lw["windows"]) == 3, len(lw["windows"]))
+    with patch(_windows=lambda: wins[3:], _find_app=lambda n: names.get(n.lower()), _app_by_pid=lambda pid: None):
+        check("在运行但没有可见窗口 → 提示先 open_app", raises(lambda: _pick_window("飞书"), RuntimeError, "open_app"))
+        check("list_windows 说明窗口不可见", "没有它的窗口" in json.loads(list_windows("飞书")).get("note", ""))
+    with patch(_windows=lambda: wins):
+        check("主窗口判断排除细长条", len(_visible_windows(feishu)) == 2)
+
+    # open_app：应用在运行但窗口关了 → 叫回来，而且不用干等 5 秒
+    st2 = {"reopened": False}
+
+    def reopen(ra):
+        st2["reopened"] = True
+        return "点击程序坞图标"
+    with patch(_run=lambda cmd, timeout=20: "", ALLOWED=set(), _log=lambda *a, **k: None, _mouse_pos=lambda: (500.0, 400.0),
+               _find_app=lambda n: feishu, _reopen_windows=reopen,
+               _frontmost_app=lambda: feishu if st2["reopened"] else FakeApp("AWS Quick", "com.amazon.quick", 1),
+               _visible_windows=lambda ra: [{}] if st2["reopened"] else []):
+        t0 = time.monotonic(); r = open_app("Feishu"); el = time.monotonic() - t0
+        check("窗口关着 → 叫回窗口，约 1 秒内返回", st2["reopened"] and "叫回来" in r and el < 1.5, f"{el:.2f}s {r}")
+    with patch(_run=lambda cmd, timeout=20: "", ALLOWED=set(), _log=lambda *a, **k: None, _mouse_pos=lambda: (500.0, 400.0),
+               _find_app=lambda n: feishu, _reopen_windows=lambda ra: "", _frontmost_app=lambda: feishu,
+               _visible_windows=lambda ra: []):
+        r = open_app("Feishu")
+        check("叫不回窗口 → 如实说明没有可见窗口", "没有可见窗口" in r, r)
+
+    # run_actions：截图步骤
+    fake_shots = []
+
+    def fake_shot(**kw):
+        fake_shots.append(kw)
+        return [json.dumps({"target": f"shot{len(fake_shots)}"}), f"IMG{len(fake_shots)}"]
+    with patch(**base, ALLOWED=set(), _BATCH_FUNCS={**_BATCH_FUNCS, "screenshot": fake_shot}):
+        out = _run_actions([{"action": "screenshot", "app": "Feishu"}, {"action": "wait", "ms": 0},
+                            {"action": "screenshot", "app": "Feishu"}], "", threading.Event())
+        summ = json.loads(out[0])
+        check("run_actions 里截图，图片按顺序放在结果后面",
+              summ["status"] == "ok" and out[1:] == ["第 1 步截图", "IMG1", "第 3 步截图", "IMG2"]
+              and "IMG" not in out[0], out[1:])
+        check("一批超过 5 张截图 → 拒绝", raises(lambda: _run_actions([{"action": "screenshot"}] * 6, "", threading.Event()),
+                                           ValueError, "最多截 5 张"))
 
     # AX 遍历总时长上限
     ctx = {"limit": 10, "max_depth": 5, "deadline": time.monotonic() - 1, "nodes": 0, "truncated": False,
