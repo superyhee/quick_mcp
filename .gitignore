@@ -17,3 +17,6 @@ __pycache__/
 .env
 *.pem
 *.key
+
+# code-agent 测试任务集的运行目录和结果
+code-agent/bench/runs/

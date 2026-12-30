@@ -7,7 +7,8 @@
 | `read` | `path`, `offset?`, `limit?` | 读文本文件，默认前 2000 行、最多 50KB，超长行截断；png/jpg/gif/webp 以图片返回 |
 | `write` | `path`, `content` | 新建或整个覆盖文件，自动创建上级目录 |
 | `edit` | `path`, `oldText`, `newText`，或 `path`, `edits` | 精确替换：`oldText` 必须完全一致且在文件里只出现一次；返回 diff；自动兼容 CRLF；匹配失败时给出最相近的行作提示；传 `edits`（`{oldText, newText}` 列表，最多 50 处）可一次改同一文件的多处 |
-| `bash` | `command`, `timeout?` | 在项目根目录执行命令，合并 stdout/stderr；输出超过 2000 行或 50KB 时只保留尾部，完整内容写到临时文件；非 0 退出码或超时会标记为错误；支持取消（整个进程组一起结束） |
+| `search` | `pattern`, `path?`, `glob?`, `literal?`, `ignore_case?`, `context?`, `files_only?`, `max_results?` | 搜索代码：结果是 `文件:行号:内容`，路径相对项目根目录；遵守 `.gitignore`，跳过 node_modules、构建目录和二进制文件；全小写时自动忽略大小写。有 ripgrep 时用 rg，在 git 仓库里用 git grep，否则用 Python 遍历 |
+| `bash` | `command`, `timeout?`, `cwd?` | 在项目根目录执行命令，合并 stdout/stderr；输出超过 2000 行或 50KB 时只保留尾部，完整内容写到临时文件；非 0 退出码或超时会标记为错误；支持取消（整个进程组一起结束） |
 
 服务在 MCP 握手时还会通过 `instructions` 下发一段 Pi 风格的使用规范（先读再改、edit 要精确匹配、长任务用 tmux、状态写到 TODO.md/PLAN.md 等）。
 
@@ -93,6 +94,9 @@ python3 pi_tools_mcp.py --selftest
 | `--shell` | `PI_MCP_SHELL` | `/bin/bash` | 执行命令用的 shell |
 | `--audit-log` | `PI_MCP_AUDIT_LOG` | `~/.pi-tools-mcp/audit.log` | write/edit/bash 的审计日志，`0` 关闭 |
 | `--shutdown-grace` | `PI_MCP_SHUTDOWN_GRACE` | 30 | 客户端断开或收到 SIGTERM 后，等待正在执行的调用完成的秒数，超时后结束剩下的命令 |
+| `--no-check` | `PI_MCP_CHECK=0` | 开启 | 关闭 write/edit 后的自动检查 |
+| `--no-rules` | `PI_MCP_RULES=0` | 开启 | 不自动附带 AGENTS.md / CLAUDE.md 等项目规矩文件 |
+| `--rules-ttl` | `PI_MCP_RULES_TTL` | 1800 | 同一个规矩文件多少秒后再附带一次（服务进程会跨多次对话） |
 
 命令行参数优先于环境变量。启动时会自动把 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等目录补进 PATH，避免从 GUI 拉起时找不到 brew/npm/uv；如果没有任何 `LANG`/`LC_*` 变量，会补上 UTF-8 locale。
 
@@ -109,19 +113,27 @@ python3 pi_tools_mcp.py --selftest
   ```
 - **原子写入**：write/edit 先写同目录的临时文件再替换，中途失败不会留下半个文件；保留原文件权限，路径是符号链接时写入链接指向的文件。
 - **后台进程**：bash 在 shell 退出时就返回，`cmd &` 启动的后台进程会继续运行，不会让调用卡到超时。开发服务器这类需要反复看输出的进程，还是建议用 tmux。
+- **改完自动检查**：write/edit 成功后按文件类型做一次快速检查，结果附在返回里（文件照样写入）：Python 语法（装了 ruff 时再查语法错误和未定义的名字）、JSON、TOML、YAML（装了 PyYAML 时）、XML/plist、JS（`node --check`）、Shell（`bash -n`）、Ruby、Go、PHP（装了对应工具时）。模型能在改完的当下发现缩进错、括号漏了、名字写错，不用等到跑测试。每项检查最多 10 秒。
+- **项目规矩**：第一次在某个目录里读写或执行命令时，服务会找出从项目根目录（及其上级，最多到 home）到这个目录沿途的 `AGENTS.md`、`CLAUDE.md`、`AGENT.md`、`.cursorrules`、`.github/copilot-instructions.md`，以及 `~/.pi-tools-mcp/AGENTS.md`（全局），把内容附在那次工具结果的最前面（单个文件最多 8KB，一次最多 16KB）。同一个文件之后不再重复，文件改了或过了 30 分钟会再附带一次。这样不依赖客户端是否把 MCP 的 `instructions` 交给模型。
 - **大输出**：命令输出直接写到日志文件，不占内存；超过 2000 行或 50KB 时只把尾部返回给模型，完整输出保留在 `$TMPDIR/pi-tools-mcp/`，服务启动时会清理超过 1 天的旧日志。
 - **输出清理**：bash 输出里的 ANSI 颜色/光标转义会去掉；用 `\r` 刷新的进度条只保留最后显示的内容；man 页面的加粗退格、其他控制字符会去掉，NUL 显示成 `␀`（如 `find -print0`）。看起来是二进制的输出（NUL、控制字节、无效 UTF-8 超过 10%，如 `cat` 了可执行文件或图片）不直接返回，只给出完整日志的路径。这样模型不会读到乱码，Quick 处理结果时也不会因为控制字符出错。完整日志保留原始字节。read 不做这层清理，因为 edit 需要和文件内容逐字一致。
 - **取消**：客户端取消调用时，整个进程组会被结束，被取消的请求不再返回结果（符合 MCP 规范）。
 - **断开不丢调用**：Quick 重启连接器（关闭 stdin 或发 SIGTERM）时，服务会先等正在执行的命令和写入完成，最多 `--shutdown-grace` 秒，不会把执行到一半的操作直接丢掉。
 - **审计日志**：每一次 write/edit/bash 都记一行 JSON：时间、路径或命令、工作目录、退出码、耗时、是否成功；被拒绝的操作也会记录。**不记录文件内容**，报错只记第一行（edit 报错里"最相近的行"含文件内容，不写入）。超过 5MB 轮转为 `audit.log.1`。
 
-## 6. 推荐搭配的 Quick 智能体指令
+## 6. 测试任务集
+
+[`bench/`](bench/) 里有 6 个固定的编程任务（修 bug、加功能、跨文件重命名、改 GBK 老文件、遵守 AGENTS.md、根据报错定位），每个都有模型看不到的检查脚本。每次改进前后各跑一遍，比较通过率、调用次数和耗时，详见 [bench/README.md](bench/README.md)。
+
+## 7. 推荐搭配的 Quick 智能体指令
 
 可以在 Quick 里建一个 "Quick Coder" 智能体，挂上这个连接器，指令参考（借鉴 Pi 的系统提示词）：
 
 ```
-你是一个编程助手，通过 read / write / edit / bash 工具在用户的项目里工作。
-- 用 bash 做 ls、grep、find、git、运行测试和构建。
+你是一个编程助手，通过 read / write / edit / bash / search 工具在用户的项目里工作。
+- 用 search 找代码，用 bash 做 ls、git、运行测试和构建。
+- 工具结果里附带的项目规矩（AGENTS.md 等）必须遵守；write/edit 报告的检查问题要马上修。
+- 修 bug 先写一个能复现的测试；改完跑相关测试，没跑过不说完成。
 - 修改前先用 read 看文件；用 edit 做精确修改（oldText 必须完全一致且唯一）；write 只用于新文件或整体重写。
 - 长时间运行的进程（dev server、watch、REPL）用 tmux 启动，再用 tmux capture-pane 查看输出。
 - 任务进度写到 TODO.md，方案写到 PLAN.md。
@@ -129,7 +141,7 @@ python3 pi_tools_mcp.py --selftest
 - 每次改完运行测试或构建来验证；最后用纯文本简洁总结改了什么。
 ```
 
-## 7. 安全提示
+## 8. 安全提示
 
 和 Pi 一样默认**完全放权（YOLO）**：智能体可以读写任意文件、执行任意命令，权限等同你的用户账号。建议：
 
@@ -139,6 +151,14 @@ python3 pi_tools_mcp.py --selftest
 
 ## 更新记录
 
+- **0.5.0**
+  - 新增 `search` 工具：rg → git grep → Python 三级后端，遵守 `.gitignore`，跳过依赖和构建目录，结果带行号
+  - write/edit 后自动检查语法（Python、ruff、JSON、TOML、YAML、XML、JS、Shell 等），问题附在结果里
+  - 自动附带项目规矩文件（AGENTS.md、CLAUDE.md 等），不依赖 MCP `instructions`
+  - 修复：客户端把 `oldText`/`newText` 补成空字符串时，`edits` 被误判为两种写法混用
+  - 审计日志新增 read/search 记录和检查结果（`check: ok/fail`）
+  - 新增测试任务集 [`bench/`](bench/)：6 个固定编程任务 + 隐藏检查脚本，从审计日志统计调用次数和耗时
+  - 自检扩充到 64 项
 - **0.4.0**
   - edit 支持 `edits`：一次调用改同一文件的多处，全部成功才写入，返回一个合并的 diff；审计日志记录改动处数和行号
   - 自检扩充到 39 项
