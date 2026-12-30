@@ -126,7 +126,7 @@ python3 pi_tools_mcp.py --selftest
 
 ## 6. 远程模式（云端开发机）
 
-`--http` 让 code-agent 以 Streamable HTTP 提供远程 MCP，可以部署到云端，让 Quick Coder 不依赖你的 Mac 在线。[`cloud/`](cloud/) 里有 Dockerfile、Caddy（HTTPS）配置、EC2 的 CloudFormation 模板和一键部署脚本，详见 [cloud/README.md](cloud/README.md)。
+`--http` 让 code-agent 以 Streamable HTTP 提供远程 MCP，可以部署到云端，让 Quick Coder 不依赖你的 Mac 在线。[`cloud/`](cloud/) 里有 Dockerfile、Caddy（HTTPS）配置，以及 Lightsail 和 EC2 两种一键部署脚本，详见 [cloud/README.md](cloud/README.md)。
 
 ```bash
 openssl rand -hex 32 > ~/.code-agent-token
@@ -166,6 +166,7 @@ python3 pi_tools_mcp.py --root ~/Projects --restrict --http 127.0.0.1:8080 --tok
 - **0.6.0**
   - 新增 Streamable HTTP 远程模式（`--http`）：Bearer/X-API-Key 令牌认证、Mcp-Session-Id 会话、批量请求、取消、Origin 校验、`/healthz`；没有令牌时拒绝监听公网地址
   - 新增 [`cloud/`](cloud/)：Docker 镜像、Caddy HTTPS、EC2 CloudFormation 模板、`deploy.sh`
+  - 新增 Lightsail 部署：`lightsail-bootstrap.sh`、`deploy-lightsail.sh`（固定月费、自动快照、删除前建最终快照）
   - 用官方 MCP Python SDK 客户端验证（直连和经 Caddy HTTPS）
   - 自检扩充到 80 项
 - **0.5.0**
