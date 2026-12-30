@@ -39,7 +39,7 @@ import time
 import traceback
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.3.1"
+SERVER_VERSION = "0.4.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -64,6 +64,7 @@ Guidelines:
 - Use bash for file operations like ls, grep (or rg), find, git, running tests and builds.
 - Use read to examine files before editing. Large files: use offset/limit.
 - Use edit for precise changes. oldText must match the file EXACTLY (including whitespace) and be unique; include surrounding lines to make it unique.
+- To change several places in the same file, call edit once with `edits` (a list of {oldText, newText}) instead of calling edit repeatedly. All edits are matched against the file as it was before the call and are applied together; if any edit does not match, nothing is written.
 - Use write only for new files or complete rewrites.
 - Relative paths are resolved against the primary project root; bash runs there by default. To run a command in another project root, pass bash `cwd` instead of `cd`-ing out of the project.
 - edit/write keep a file's original encoding (UTF-8, UTF-8 with BOM, GBK/GB18030, UTF-16) and line endings. edit refuses files it cannot decode losslessly; convert those with bash (e.g. iconv) first.
@@ -363,14 +364,51 @@ def tool_write(args: dict) -> list:
     return [{"type": "text", "text": f"{verb} {path} ({len(data)} bytes, {n_lines} lines{note})"}]
 
 
+MAX_EDITS = 50
+
+
+def _close_hint(old: str, content: str) -> str:
+    first = old.strip().splitlines()[0].strip() if old.strip() else ""
+    if not first:
+        return ""
+    cand = [ln.strip() for ln in content.splitlines()]
+    close = difflib.get_close_matches(first, cand, n=3, cutoff=0.6)
+    return ("\nClosest lines in file:\n" + "\n".join(f"  {c}" for c in close)) if close else ""
+
+
+def _edit_list(args: dict) -> tuple:
+    """返回 ([(oldText, newText)], 是否多处模式)。兼容单处的 oldText/newText 和多处的 edits。"""
+    edits = args.get("edits")
+    has_single = args.get("oldText") is not None or args.get("newText") is not None
+    if edits is None:
+        old, new = args.get("oldText"), args.get("newText")
+        if not isinstance(old, str) or old == "":
+            raise ToolError("oldText (non-empty string) is required, or pass `edits` to change several places")
+        if not isinstance(new, str):
+            raise ToolError("newText (string) is required")
+        return [(old, new)], False
+    if has_single:
+        raise ToolError("Pass either oldText/newText or edits, not both. Put every change into `edits`.")
+    if not isinstance(edits, list) or not edits:
+        raise ToolError("edits must be a non-empty list of {oldText, newText}")
+    if len(edits) > MAX_EDITS:
+        raise ToolError(f"Too many edits ({len(edits)}); at most {MAX_EDITS} per call. Split them or use write.")
+    out = []
+    for i, e in enumerate(edits, 1):
+        if not isinstance(e, dict):
+            raise ToolError(f"edits[{i}] must be an object with oldText and newText")
+        old, new = e.get("oldText"), e.get("newText")
+        if not isinstance(old, str) or old == "":
+            raise ToolError(f"edits[{i}].oldText (non-empty string) is required")
+        if not isinstance(new, str):
+            raise ToolError(f"edits[{i}].newText (string) is required")
+        out.append((old, new))
+    return out, True
+
+
 def tool_edit(args: dict) -> list:
     path = resolve_path(args.get("path", ""))
-    old = args.get("oldText")
-    new = args.get("newText")
-    if not isinstance(old, str) or old == "":
-        raise ToolError("oldText (non-empty string) is required")
-    if not isinstance(new, str):
-        raise ToolError("newText (string) is required")
+    edits, multi = _edit_list(args)
     if not os.path.isfile(path):
         raise ToolError(f"File not found: {path}")
 
@@ -383,37 +421,54 @@ def tool_edit(args: dict) -> list:
             f"corrupting the file. Check the encoding with bash (`file -I {os.path.basename(path)}`), "
             f"convert it with iconv, or change it with a script that handles the encoding.")
     content, enc, bom = decoded
+    crlf = "\r\n" in content
 
-    # 文件是 CRLF 而模型给的是 LF 时，自动对齐换行符
-    if "\r\n" in content and "\r\n" not in old and "\n" in old:
-        old = old.replace("\n", "\r\n")
-        new = new.replace("\n", "\r\n")
+    # 所有改动都在原文上定位：先全部检查，任何一处不通过就整体拒绝，文件不动
+    spans = []                      # (start, end, newText, 序号)
+    problems = []
+    for i, (old, new) in enumerate(edits, 1):
+        tag = f"edits[{i}]: " if multi else ""
+        if crlf and "\r\n" not in old and "\n" in old:   # 文件是 CRLF 而模型给的是 LF 时，自动对齐换行符
+            old = old.replace("\n", "\r\n")
+            new = new.replace("\n", "\r\n")
+        if old == new:
+            problems.append(f"{tag}oldText and newText are identical; nothing to change.")
+            continue
+        count = content.count(old)
+        if count == 0:
+            problems.append(
+                f"{tag}Could not find oldText in {path}. It must match exactly, including whitespace "
+                f"and indentation. Read the file again and copy the exact text.{_close_hint(old, content)}")
+            continue
+        if count > 1:
+            problems.append(
+                f"{tag}Found {count} occurrences of oldText in {path}. Include more surrounding "
+                f"context so it matches exactly one location.")
+            continue
+        pos = content.index(old)
+        spans.append((pos, pos + len(old), new, i))
+    spans.sort()
+    for (s1, e1, _, i1), (s2, e2, _, i2) in zip(spans, spans[1:]):
+        if s2 < e1:
+            problems.append(f"edits[{i1}] and edits[{i2}] overlap in the file. Merge them into one edit.")
+    if problems:
+        head = (f"No changes were written: {len(problems)} of {len(edits)} edit(s) failed. "
+                f"Fix them and send all edits again.\n" if multi else "")
+        raise ToolError(head + "\n".join(problems))
 
-    count = content.count(old)
-    if count == 0:
-        hint = ""
-        first = old.strip().splitlines()[0].strip() if old.strip() else ""
-        if first:
-            cand = [ln.strip() for ln in content.splitlines()]
-            close = difflib.get_close_matches(first, cand, n=3, cutoff=0.6)
-            if close:
-                hint = "\nClosest lines in file:\n" + "\n".join(f"  {c}" for c in close)
-        raise ToolError(
-            f"Could not find oldText in {path}. It must match exactly, including whitespace "
-            f"and indentation. Read the file again and copy the exact text.{hint}")
-    if count > 1:
-        raise ToolError(
-            f"Found {count} occurrences of oldText in {path}. Include more surrounding "
-            f"context so it matches exactly one location.")
-    if old == new:
-        raise ToolError("oldText and newText are identical; nothing to change.")
-
-    updated = content.replace(old, new, 1)
+    parts, last = [], 0
+    for st, en, new, _ in spans:
+        parts.append(content[last:st])
+        parts.append(new)
+        last = en
+    parts.append(content[last:])
+    updated = "".join(parts)
     _atomic_write(path, _encode_text(updated, enc, bom, path))
 
     # 生成 diff，方便模型和用户确认改动
-    line_no = content[: content.index(old)].count("\n") + 1
-    audit("edit", path=path, line=line_no, encoding=_encoding_label(enc, bom), ok=True)
+    lines = [content[:st].count("\n") + 1 for st, _, _, _ in spans]
+    audit("edit", path=path, line=lines[0], edits=len(spans), lines=lines,
+          encoding=_encoding_label(enc, bom), ok=True)
     diff = list(difflib.unified_diff(
         content.splitlines(), updated.splitlines(),
         fromfile=f"a/{os.path.basename(path)}", tofile=f"b/{os.path.basename(path)}",
@@ -421,7 +476,11 @@ def tool_edit(args: dict) -> list:
     if len(diff) > 200:
         diff = diff[:200] + [f"... ({len(diff) - 200} more diff lines)"]
     enc_note = "" if (enc == "utf-8" and not bom) else f" Kept encoding {_encoding_label(enc, bom)}."
-    text = f"Edited {path} (change starts at line {line_no}).{enc_note}\n" + "\n".join(diff)
+    if len(spans) == 1:
+        summary = f"Edited {path} (change starts at line {lines[0]})."
+    else:
+        summary = f"Edited {path}: applied {len(spans)} edits (lines {', '.join(map(str, lines))})."
+    text = f"{summary}{enc_note}\n" + "\n".join(diff)
     return [{"type": "text", "text": _clip_bytes(text, MAX_OUTPUT_BYTES)}]
 
 
@@ -672,15 +731,33 @@ TOOLS = [
         "name": "edit",
         "description": (
             "Edit a file by replacing exact text. The oldText must match exactly (including whitespace) "
-            "and must be unique in the file. Use this for precise, surgical edits."),
+            "and must be unique in the file. Use this for precise, surgical edits. "
+            "To change several places in one file, pass `edits` (a list of {oldText, newText}) instead of "
+            "oldText/newText: every oldText is matched against the original file, edits must not overlap, "
+            "and they are applied together in one write. If any edit fails, nothing is written."),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path to the file to edit (relative or absolute)"},
-                "oldText": {"type": "string", "description": "Exact text to find and replace (must match exactly)"},
-                "newText": {"type": "string", "description": "New text to replace the old text with"},
+                "oldText": {"type": "string", "description": "Exact text to find and replace (must match exactly). "
+                            "Omit when using edits."},
+                "newText": {"type": "string", "description": "New text to replace the old text with. Omit when using edits."},
+                "edits": {
+                    "type": "array",
+                    "description": f"Several replacements in the same file, applied together (max {MAX_EDITS}).",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "oldText": {"type": "string", "description": "Exact text to find (unique in the original file)"},
+                            "newText": {"type": "string", "description": "Replacement text"},
+                        },
+                        "required": ["oldText", "newText"],
+                    },
+                    "minItems": 1,
+                    "maxItems": MAX_EDITS,
+                },
             },
-            "required": ["path", "oldText", "newText"],
+            "required": ["path"],
         },
         "annotations": {"title": "Edit file", "destructiveHint": True},
     },
@@ -925,6 +1002,32 @@ def selftest() -> int:
     call_tool("write", {"path": "dup.txt", "content": "a\na\n"})
     check("edit ambiguous", call_tool("edit", {"path": "dup.txt", "oldText": "a", "newText": "b"}), True)
 
+    # 一次改多处
+    call_tool("write", {"path": "multi.py", "content": "A = 1\nB = 2\n\ndef f():\n    return A + B\n\nC = 3\n"})
+    r = call_tool("edit", {"path": "multi.py", "edits": [
+        {"oldText": "C = 3", "newText": "C = 30"},
+        {"oldText": "A = 1", "newText": "A = 10"},
+        {"oldText": "    return A + B", "newText": "    return A + B + C"}]})
+    check("multi edit", r, extra=raw("multi.py") == b"A = 10\nB = 2\n\ndef f():\n    return A + B + C\n\nC = 30\n"
+          and "applied 3 edits (lines 1, 5, 7)" in r["content"][0]["text"])
+    before = raw("multi.py")
+    r = call_tool("edit", {"path": "multi.py", "edits": [
+        {"oldText": "B = 2", "newText": "B = 20"}, {"oldText": "nope", "newText": "x"}]})
+    check("multi edit all-or-nothing", r, True, extra=raw("multi.py") == before
+          and "1 of 2 edit(s) failed" in r["content"][0]["text"] and "edits[2]" in r["content"][0]["text"])
+    r = call_tool("edit", {"path": "multi.py", "edits": [
+        {"oldText": "A = 10\nB = 2", "newText": "x"}, {"oldText": "B = 2\n", "newText": "y"}]})
+    check("multi edit overlap refused", r, True, extra=raw("multi.py") == before and "overlap" in r["content"][0]["text"])
+    r = call_tool("edit", {"path": "multi.py", "edits": [{"oldText": "B = 2", "newText": "B = A"},
+                                                           {"oldText": "A = 10", "newText": "A = B"}]})
+    check("multi edit matches original text", r, extra=raw("multi.py").startswith(b"A = B\nB = A\n"))
+    check("edit rejects both forms", call_tool("edit", {"path": "multi.py", "oldText": "A", "newText": "Z",
+                                                          "edits": [{"oldText": "B", "newText": "Y"}]}), True)
+    put("crlf.txt", b"one\r\ntwo\r\nthree\r\n")
+    call_tool("edit", {"path": "crlf.txt", "edits": [{"oldText": "one\ntwo", "newText": "1\n2"},
+                                                       {"oldText": "three", "newText": "3"}]})
+    check("multi edit CRLF", {"isError": False, "content": [{}]}, extra=raw("crlf.txt") == b"1\r\n2\r\n3\r\n")
+
     # 编码保护
     put("gbk.c", "// 车辆控制模块\nint speed = 0;\n".encode("gbk"))
     r = call_tool("read", {"path": "gbk.c"})
@@ -1015,11 +1118,12 @@ def selftest() -> int:
     with open(CFG.audit_log, encoding="utf-8") as f:
         recs = [json.loads(x) for x in f]
     logged = {x["tool"] for x in recs}
+    multi_logged = any(x["tool"] == "edit" and x.get("edits") == 3 and x.get("lines") == [1, 5, 7] for x in recs)
     has_exit = any(x["tool"] == "bash" and x.get("command") == "exit 3" and x.get("exit") == 3 for x in recs)
     denied = any(x["tool"] == "bash" and x.get("ok") is False and x.get("cwd") == "/" for x in recs)
     no_content = not any("hello pi" in json.dumps(x, ensure_ascii=False) or "content" in x for x in recs)
     check("audit log", {"isError": False, "content": [{}]},
-          extra=logged == {"write", "edit", "bash"} and has_exit and denied and no_content,
+          extra=logged == {"write", "edit", "bash"} and has_exit and denied and no_content and multi_logged,
           detail=f"{len(recs)} records, tools={sorted(logged)}")
 
     print("\nALL PASS" if ok else "\nSOME TESTS FAILED")
