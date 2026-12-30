@@ -163,6 +163,9 @@ python3 pi_tools_mcp.py --root ~/Projects --restrict --http 127.0.0.1:8080 --tok
 
 ## 更新记录
 
+- **0.6.1**
+  - 修复：HTTP 模式下被拒绝的请求（401/403/404 等）没有读掉请求体，经反向代理复用的长连接里，残留的请求体会拼到下一个请求开头，导致正常请求返回 501。现在回复前总会读掉请求体，读不掉时关闭连接
+  - 部署脚本：SSH 白名单改为登录后读取真实来源 IP（公司 VPN 会按目的地使用不同的出口 IP）
 - **0.6.0**
   - 新增 Streamable HTTP 远程模式（`--http`）：Bearer/X-API-Key 令牌认证、Mcp-Session-Id 会话、批量请求、取消、Origin 校验、`/healthz`；没有令牌时拒绝监听公网地址
   - 新增 [`cloud/`](cloud/)：Docker 镜像、Caddy HTTPS、EC2 CloudFormation 模板、`deploy.sh`
