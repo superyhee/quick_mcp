@@ -6,13 +6,16 @@ pi-tools-mcp — 一个零依赖的本地 MCP 服务器（stdio 传输），
 用法:
     python3 pi_tools_mcp.py --root /path/to/project            # 作为 MCP 服务运行
     python3 pi_tools_mcp.py --root /path/to/project --restrict # 限制只能访问 root 内的文件
+    python3 pi_tools_mcp.py --root /path/a --root /path/b      # 多个项目目录，第一个是主目录
     python3 pi_tools_mcp.py --selftest                         # 本地自检
 
 环境变量（与命令行参数等价，参数优先）:
-    PI_MCP_ROOT                 工作目录（相对路径和 bash 的 cwd 都基于它），默认当前目录
-    PI_MCP_RESTRICT=1           只允许读写 root 目录内的路径
+    PI_MCP_ROOT                 项目根目录，多个用 ":" 分隔；第一个是主目录（相对路径和 bash 默认 cwd 基于它），默认当前目录
+    PI_MCP_RESTRICT=1           只允许读写这些根目录内的路径（bash 的 cwd 也必须在根目录内）
     PI_MCP_BASH_TIMEOUT=300     bash 默认超时（秒）；0 表示不设超时（与 Pi 原版一致）
     PI_MCP_SHELL=/bin/bash      执行命令用的 shell
+    PI_MCP_AUDIT_LOG            write/edit/bash 审计日志，默认 ~/.pi-tools-mcp/audit.log；设为 0 关闭
+    PI_MCP_SHUTDOWN_GRACE=30    客户端断开或收到 SIGTERM 后，等待正在执行的调用完成的秒数
 
 只依赖 Python 3.8+ 标准库。
 """
@@ -35,7 +38,7 @@ import time
 import traceback
 
 SERVER_NAME = "pi-tools"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 SUPPORTED_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 DEFAULT_READ_LINES = 2000          # read 默认最多读 2000 行（同 Pi）
@@ -44,6 +47,8 @@ MAX_OUTPUT_BYTES = 50 * 1024       # 单次返回给模型的文本上限 50KB�
 BASH_MAX_LINES = 2000              # bash 输出保留尾部 2000 行（同 Pi）
 LOG_DIR = os.path.join(tempfile.gettempdir(), "pi-tools-mcp")   # bash 输出日志目录
 LOG_MAX_AGE = 24 * 3600            # 启动时清理超过 1 天的旧日志
+AUDIT_MAX_BYTES = 5 * 1024 * 1024  # 审计日志超过 5MB 轮转为 .1
+AUDITED_TOOLS = ("write", "edit", "bash")
 IMAGE_TYPES = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -59,7 +64,7 @@ Guidelines:
 - Use read to examine files before editing. Large files: use offset/limit.
 - Use edit for precise changes. oldText must match the file EXACTLY (including whitespace) and be unique; include surrounding lines to make it unique.
 - Use write only for new files or complete rewrites.
-- Relative paths are resolved against the project root; bash runs with the project root as its working directory.
+- Relative paths are resolved against the primary project root; bash runs there by default. To run a command in another project root, pass bash `cwd` instead of `cd`-ing out of the project.
 - edit/write keep a file's original encoding (UTF-8, UTF-8 with BOM, GBK/GB18030, UTF-16) and line endings. edit refuses files it cannot decode losslessly; convert those with bash (e.g. iconv) first.
 - bash returns as soon as the shell exits; jobs started with `&` keep running in the background. For long-running processes (dev servers, watchers, REPLs) prefer tmux so you can check their output later.
 - Keep task state in files (e.g. TODO.md, PLAN.md) instead of memory.
@@ -74,8 +79,11 @@ class ToolError(Exception):
 # 配置
 # --------------------------------------------------------------------------- #
 class Config:
-    root = os.getcwd()
+    root = os.getcwd()          # 主目录：相对路径基准、bash 默认 cwd
+    roots: list = []            # 所有项目根目录（第一个是主目录）
     restrict = False
+    audit_log: str | None = None
+    shutdown_grace = 30.0
     bash_timeout: float | None = 300.0
     shell = "/bin/bash"
 
@@ -122,12 +130,54 @@ def resolve_path(p: str) -> str:
     if not os.path.isabs(p):
         p = os.path.join(CFG.root, p)
     p = os.path.normpath(p)
-    if CFG.restrict:
-        real_root = os.path.realpath(CFG.root)
-        real_p = os.path.realpath(p)
-        if real_p != real_root and not real_p.startswith(real_root + os.sep):
-            raise ToolError(f"Access denied: {p} is outside the project root {CFG.root}")
+    if CFG.restrict and not _within_roots(p):
+        raise ToolError(f"Access denied: {p} is outside the project root(s): {', '.join(_all_roots())}")
     return p
+
+
+def _all_roots() -> list:
+    return CFG.roots or [CFG.root]
+
+
+def _within_roots(p: str) -> bool:
+    real_p = os.path.realpath(p)
+    for r in _all_roots():
+        real_r = os.path.realpath(r)
+        if real_p == real_r or real_p.startswith(real_r.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+# --------------------------------------------------------------------------- #
+# 审计日志：只记录做了什么（路径、命令、退出码），不记录文件内容
+# --------------------------------------------------------------------------- #
+_audit_lock = threading.Lock()
+
+
+def audit(tool: str, **kw) -> None:
+    path = CFG.audit_log
+    if not path:
+        return
+    rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "pid": os.getpid(), "tool": tool, **kw}
+    line = json.dumps(rec, ensure_ascii=False, default=str) + "\n"
+    try:
+        with _audit_lock:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            try:
+                if os.path.getsize(path) > AUDIT_MAX_BYTES:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(line)
+    except OSError as e:
+        log(f"audit log write failed: {e}")
+
+
+def _audit_args(name: str, args: dict) -> dict:
+    if name == "bash":
+        return {"command": str(args.get("command", ""))[:2000], "cwd": args.get("cwd") or CFG.root}
+    return {"path": args.get("path")}
 
 
 def _clip_bytes(text: str, limit: int) -> str:
@@ -305,6 +355,7 @@ def tool_write(args: dict) -> list:
             enc, bom = decoded[1], decoded[2]
     data = _encode_text(content, enc, bom, path)
     _atomic_write(path, data)
+    audit("write", path=path, bytes=len(data), created=not existed, encoding=_encoding_label(enc, bom), ok=True)
     n_lines = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
     verb = "Overwrote" if existed else "Created"
     note = "" if (enc == "utf-8" and not bom) else f", kept encoding {_encoding_label(enc, bom)}"
@@ -361,6 +412,7 @@ def tool_edit(args: dict) -> list:
 
     # 生成 diff，方便模型和用户确认改动
     line_no = content[: content.index(old)].count("\n") + 1
+    audit("edit", path=path, line=line_no, encoding=_encoding_label(enc, bom), ok=True)
     diff = list(difflib.unified_diff(
         content.splitlines(), updated.splitlines(),
         fromfile=f"a/{os.path.basename(path)}", tofile=f"b/{os.path.basename(path)}",
@@ -374,6 +426,10 @@ def tool_edit(args: dict) -> list:
 
 _running: dict = {}            # request id -> Popen，用于取消
 _running_lock = threading.Lock()
+_inflight: set = set()         # 正在执行的 tools/call 请求 id
+_cancelled: set = set()        # 已被客户端取消的请求 id（不再回复）
+_workers: set = set()          # 正在执行的工作线程，断开时等待它们结束
+_workers_lock = threading.Lock()
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -440,16 +496,22 @@ def tool_bash(args: dict, request_id=None) -> tuple:
         timeout = CFG.bash_timeout
     else:
         timeout = float(timeout)
+    cwd = CFG.root
+    if args.get("cwd"):
+        cwd = resolve_path(str(args.get("cwd")))
+        if not os.path.isdir(cwd):
+            raise ToolError(f"cwd is not a directory: {cwd}")
 
     # 输出直接写到日志文件而不是管道：
     # 1) shell 退出就返回，不会被仍在运行的后台进程（cmd &）卡住；
     # 2) 输出再大也不占内存，只读尾部返回给模型。
     os.makedirs(LOG_DIR, exist_ok=True)
     fd, log_path = tempfile.mkstemp(prefix="bash-", suffix=".log", dir=LOG_DIR)
+    t0 = time.monotonic()
     try:
         proc = subprocess.Popen(
             [CFG.shell, "-c", command],
-            cwd=CFG.root,
+            cwd=cwd,
             stdin=subprocess.DEVNULL,
             stdout=fd,
             stderr=subprocess.STDOUT,
@@ -497,6 +559,8 @@ def tool_bash(args: dict, request_id=None) -> tuple:
     if notes:
         text += "\n\n[" + " ".join(notes) + "]"
     is_error = timed_out or (proc.returncode not in (0, None))
+    audit("bash", command=command[:2000], cwd=cwd, exit=proc.returncode, timed_out=timed_out,
+          ms=round((time.monotonic() - t0) * 1000), ok=not is_error)
     return [{"type": "text", "text": text}], is_error
 
 
@@ -556,7 +620,7 @@ TOOLS = [
     {
         "name": "bash",
         "description": (
-            "Execute a bash command in the project root directory. Returns combined stdout and stderr "
+            "Execute a bash command in the project root directory (or `cwd`). Returns combined stdout and stderr "
             "(tail-truncated to 2000 lines / 50KB; full output saved to a temp file). "
             "Returns when the shell exits; background jobs (cmd &) keep running. "
             "Optionally provide a timeout in seconds."),
@@ -565,6 +629,8 @@ TOOLS = [
             "properties": {
                 "command": {"type": "string", "description": "Bash command to execute"},
                 "timeout": {"type": "number", "description": "Timeout in seconds (optional)"},
+                "cwd": {"type": "string", "description": "Working directory (optional): absolute, or relative to the "
+                        "primary project root. Defaults to the primary project root."},
             },
             "required": ["command"],
         },
@@ -587,9 +653,14 @@ def call_tool(name: str, args: dict, request_id=None) -> dict:
             return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
         return {"content": content, "isError": is_error}
     except ToolError as e:
+        if name in AUDITED_TOOLS:
+            # 只记第一行：后面的提示（如 edit 的“最相近的行”）含文件内容
+            audit(name, **_audit_args(name, args), ok=False, error=str(e).splitlines()[0][:300] if str(e) else "")
         return {"content": [{"type": "text", "text": str(e)}], "isError": True}
     except Exception as e:  # 兜底，避免整个服务崩掉
         log(traceback.format_exc())
+        if name in AUDITED_TOOLS:
+            audit(name, **_audit_args(name, args), ok=False, error=f"{type(e).__name__}: {e}".splitlines()[0][:300])
         return {"content": [{"type": "text", "text": f"{type(e).__name__}: {e}"}], "isError": True}
 
 
@@ -607,8 +678,11 @@ def log(msg: str) -> None:
 def send(obj: dict) -> None:
     data = json.dumps(obj, ensure_ascii=False) + "\n"
     with _stdout_lock:
-        sys.stdout.write(data)
-        sys.stdout.flush()
+        try:
+            sys.stdout.write(data)
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError, ValueError):   # 客户端已断开
+            pass
 
 
 def reply(req_id, result=None, error=None) -> None:
@@ -635,7 +709,7 @@ def handle(msg: dict) -> None:
             "protocolVersion": ver,
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": SERVER_INSTRUCTIONS + f"\nProject root: {CFG.root}",
+            "instructions": SERVER_INSTRUCTIONS + _roots_text(),
         })
     elif method in ("notifications/initialized", "initialized"):
         log(f"client initialized; root={CFG.root} restrict={CFG.restrict}")
@@ -648,13 +722,29 @@ def handle(msg: dict) -> None:
         args = params.get("arguments") or {}
 
         def worker():
-            result = call_tool(name, args, req_id)
-            reply(req_id, result)
+            try:
+                result = call_tool(name, args, req_id)
+                with _running_lock:
+                    cancelled = req_id in _cancelled
+                    _cancelled.discard(req_id)
+                    _inflight.discard(req_id)
+                if not cancelled:          # MCP 规范：已取消的请求不再回复
+                    reply(req_id, result)
+            finally:
+                with _workers_lock:
+                    _workers.discard(threading.current_thread())
 
-        threading.Thread(target=worker, daemon=True).start()
+        t = threading.Thread(target=worker, daemon=True)
+        with _running_lock:
+            _inflight.add(req_id)
+        with _workers_lock:
+            _workers.add(t)
+        t.start()
     elif method == "notifications/cancelled":
         rid = params.get("requestId")
         with _running_lock:
+            if rid in _inflight:
+                _cancelled.add(rid)
             proc = _running.get(rid)
         if proc:
             log(f"cancel request {rid}")
@@ -669,9 +759,44 @@ def handle(msg: dict) -> None:
         reply(req_id, error={"code": -32601, "message": f"Method not found: {method}"})
 
 
+def _roots_text() -> str:
+    text = f"\nProject root: {CFG.root}"
+    others = _all_roots()[1:]
+    if others:
+        text += "\nOther project roots (use absolute paths, or bash cwd): " + ", ".join(others)
+    return text
+
+
+def _drain() -> None:
+    """客户端断开（stdin 结束）或收到 SIGTERM 后，等待正在执行的调用完成，最多 shutdown_grace 秒；
+    超时后结束仍在运行的命令。避免命令或文件写入执行到一半被丢掉。"""
+    with _workers_lock:
+        pending = list(_workers)
+    if not pending:
+        return
+    log(f"shutting down; waiting up to {CFG.shutdown_grace:g}s for {len(pending)} running call(s)")
+    deadline = time.monotonic() + CFG.shutdown_grace
+    for t in pending:
+        t.join(max(0.0, deadline - time.monotonic()))
+    with _running_lock:
+        procs = list(_running.values())
+    for p in procs:
+        log(f"grace period over; killing pid {p.pid}")
+        _kill_tree(p)
+    for t in pending:              # 给被结束的调用一点时间写完审计日志
+        t.join(1.0)
+
+
 def serve() -> None:
-    log(f"starting v{SERVER_VERSION}; root={CFG.root}; restrict={CFG.restrict}; "
-        f"bash_timeout={CFG.bash_timeout}; LANG={os.environ.get('LANG', '')}")
+    log(f"starting v{SERVER_VERSION}; roots={_all_roots()}; restrict={CFG.restrict}; "
+        f"bash_timeout={CFG.bash_timeout}; audit={CFG.audit_log or 'off'}; LANG={os.environ.get('LANG', '')}")
+    try:
+        _serve_loop()
+    finally:
+        _drain()
+
+
+def _serve_loop() -> None:
     stdin = sys.stdin.buffer
     while True:
         line = stdin.readline()
@@ -704,6 +829,9 @@ def serve() -> None:
 def selftest() -> int:
     tmp = tempfile.mkdtemp(prefix="pi-mcp-test-")
     CFG.root = os.path.realpath(tmp)
+    CFG.roots = [CFG.root]
+    audit_dir = tempfile.mkdtemp(prefix="pi-mcp-audit-")
+    CFG.audit_log = os.path.join(audit_dir, "audit.log")
     ok = True
 
     def check(label, res, expect_error=False, extra=True, detail=""):
@@ -786,7 +914,30 @@ def selftest() -> int:
     # restrict
     CFG.restrict = True
     check("restrict blocks outside root", call_tool("read", {"path": "/etc/hosts"}), True)
+
+    # 多个项目目录 + bash cwd
+    other = os.path.realpath(tempfile.mkdtemp(prefix="pi-mcp-test2-"))
+    CFG.roots = [CFG.root, other]
+    check("restrict allows second root", call_tool("write", {"path": os.path.join(other, "b.txt"), "content": "second root\n"}))
+    r = call_tool("bash", {"command": "pwd && cat b.txt", "cwd": other})
+    check("bash cwd", r, extra=r["content"][0]["text"].startswith(other) and "second root" in r["content"][0]["text"])
+    r = call_tool("bash", {"command": "pwd", "cwd": "src"})
+    check("bash cwd relative to primary root", r,
+          extra=r["content"][0]["text"].strip() == os.path.join(CFG.root, "src"))
+    check("bash cwd outside roots denied", call_tool("bash", {"command": "pwd", "cwd": "/"}), True)
     CFG.restrict = False
+    CFG.roots = [CFG.root]
+
+    # 审计日志
+    with open(CFG.audit_log, encoding="utf-8") as f:
+        recs = [json.loads(x) for x in f]
+    logged = {x["tool"] for x in recs}
+    has_exit = any(x["tool"] == "bash" and x.get("command") == "exit 3" and x.get("exit") == 3 for x in recs)
+    denied = any(x["tool"] == "bash" and x.get("ok") is False and x.get("cwd") == "/" for x in recs)
+    no_content = not any("hello pi" in json.dumps(x, ensure_ascii=False) or "content" in x for x in recs)
+    check("audit log", {"isError": False, "content": [{}]},
+          extra=logged == {"write", "edit", "bash"} and has_exit and denied and no_content,
+          detail=f"{len(recs)} records, tools={sorted(logged)}")
 
     print("\nALL PASS" if ok else "\nSOME TESTS FAILED")
     return 0 if ok else 1
@@ -794,8 +945,9 @@ def selftest() -> int:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pi-style read/write/edit/bash MCP server (stdio)")
-    ap.add_argument("--root", default=os.environ.get("PI_MCP_ROOT") or os.getcwd(),
-                    help="project root (cwd for bash, base for relative paths)")
+    ap.add_argument("--root", action="append", default=None,
+                    help="project root; repeat for multiple roots (the first one is the primary root: "
+                         "cwd for bash and base for relative paths)")
     ap.add_argument("--restrict", action="store_true",
                     default=os.environ.get("PI_MCP_RESTRICT", "") in ("1", "true", "yes"),
                     help="deny paths outside the project root")
@@ -803,10 +955,27 @@ def main() -> None:
                     default=float(os.environ.get("PI_MCP_BASH_TIMEOUT", "300")),
                     help="default bash timeout in seconds, 0 = none")
     ap.add_argument("--shell", default=os.environ.get("PI_MCP_SHELL", "/bin/bash"))
+    ap.add_argument("--audit-log",
+                    default=os.environ.get("PI_MCP_AUDIT_LOG", os.path.join("~", ".pi-tools-mcp", "audit.log")),
+                    help="audit log for write/edit/bash; '0' disables it")
+    ap.add_argument("--shutdown-grace", type=float,
+                    default=float(os.environ.get("PI_MCP_SHUTDOWN_GRACE", "30")),
+                    help="seconds to wait for running calls after the client disconnects")
     ap.add_argument("--selftest", action="store_true", help="run a local self test and exit")
     a = ap.parse_args()
 
-    CFG.root = os.path.realpath(os.path.expanduser(a.root))
+    roots = a.root or [r for r in (os.environ.get("PI_MCP_ROOT") or "").split(os.pathsep) if r.strip()] \
+        or [os.getcwd()]
+    CFG.roots = []
+    for r in roots:
+        rp = os.path.realpath(os.path.expanduser(r.strip()))
+        if rp not in CFG.roots:
+            CFG.roots.append(rp)
+    CFG.root = CFG.roots[0]
+    audit_v = (a.audit_log or "").strip()
+    CFG.audit_log = None if audit_v.lower() in ("", "0", "off", "false", "no") \
+        else os.path.abspath(os.path.expanduser(audit_v))
+    CFG.shutdown_grace = max(0.0, a.shutdown_grace)
     CFG.restrict = a.restrict
     CFG.bash_timeout = a.bash_timeout if a.bash_timeout and a.bash_timeout > 0 else None
     CFG.shell = a.shell
@@ -815,9 +984,14 @@ def main() -> None:
 
     if a.selftest:
         sys.exit(selftest())
-    if not os.path.isdir(CFG.root):
-        log(f"root does not exist: {CFG.root}")
+    missing = [r for r in CFG.roots if not os.path.isdir(r)]
+    if missing:
+        log(f"root does not exist: {', '.join(missing)}")
         sys.exit(2)
+
+    def _on_sigterm(signum, frame):
+        raise SystemExit(0)        # 转成正常退出，serve() 的 finally 会等待正在执行的调用
+    signal.signal(signal.SIGTERM, _on_sigterm)
     serve()
 
 

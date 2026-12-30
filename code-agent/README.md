@@ -87,10 +87,12 @@ python3 pi_tools_mcp.py --selftest
 
 | 参数 | 环境变量 | 默认值 | 说明 |
 |---|---|---|---|
-| `--root` | `PI_MCP_ROOT` | 当前目录 | 项目根目录：相对路径基于它，bash 也在这里执行 |
-| `--restrict` | `PI_MCP_RESTRICT=1` | 关闭 | 只允许读写 root 目录内的文件（只限制 read/write/edit，bash 仍然能访问任意位置） |
+| `--root`（可重复） | `PI_MCP_ROOT`（多个用 `:` 分隔） | 当前目录 | 项目根目录。可以给多个，第一个是主目录：相对路径基于它，bash 默认在这里执行；其他目录用绝对路径访问，或给 bash 传 `cwd` |
+| `--restrict` | `PI_MCP_RESTRICT=1` | 关闭 | 只允许读写这些根目录内的文件，bash 的 `cwd` 也必须在根目录内（命令本身仍能访问任意位置，比如 `cd /`） |
 | `--bash-timeout` | `PI_MCP_BASH_TIMEOUT` | 300 | bash 默认超时秒数，`0` 表示不限时（和 Pi 原版一样） |
 | `--shell` | `PI_MCP_SHELL` | `/bin/bash` | 执行命令用的 shell |
+| `--audit-log` | `PI_MCP_AUDIT_LOG` | `~/.pi-tools-mcp/audit.log` | write/edit/bash 的审计日志，`0` 关闭 |
+| `--shutdown-grace` | `PI_MCP_SHUTDOWN_GRACE` | 30 | 客户端断开或收到 SIGTERM 后，等待正在执行的调用完成的秒数，超时后结束剩下的命令 |
 
 命令行参数优先于环境变量。启动时会自动把 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 等目录补进 PATH，避免从 GUI 拉起时找不到 brew/npm/uv；如果没有任何 `LANG`/`LC_*` 变量，会补上 UTF-8 locale。
 
@@ -100,7 +102,9 @@ python3 pi_tools_mcp.py --selftest
 - **原子写入**：write/edit 先写同目录的临时文件再替换，中途失败不会留下半个文件；保留原文件权限，路径是符号链接时写入链接指向的文件。
 - **后台进程**：bash 在 shell 退出时就返回，`cmd &` 启动的后台进程会继续运行，不会让调用卡到超时。开发服务器这类需要反复看输出的进程，还是建议用 tmux。
 - **大输出**：命令输出直接写到日志文件，不占内存；超过 2000 行或 50KB 时只把尾部返回给模型，完整输出保留在 `$TMPDIR/pi-tools-mcp/`，服务启动时会清理超过 1 天的旧日志。
-- **取消**：客户端取消调用时，整个进程组会被结束。
+- **取消**：客户端取消调用时，整个进程组会被结束，被取消的请求不再返回结果（符合 MCP 规范）。
+- **断开不丢调用**：Quick 重启连接器（关闭 stdin 或发 SIGTERM）时，服务会先等正在执行的命令和写入完成，最多 `--shutdown-grace` 秒，不会把执行到一半的操作直接丢掉。
+- **审计日志**：每一次 write/edit/bash 都记一行 JSON：时间、路径或命令、工作目录、退出码、耗时、是否成功；被拒绝的操作也会记录。**不记录文件内容**，报错只记第一行（edit 报错里"最相近的行"含文件内容，不写入）。超过 5MB 轮转为 `audit.log.1`。
 
 ## 6. 推荐搭配的 Quick 智能体指令
 
@@ -126,6 +130,12 @@ python3 pi_tools_mcp.py --selftest
 
 ## 更新记录
 
+- **0.3.0**
+  - 支持多个项目根目录（`--root` 可重复）；bash 新增 `cwd` 参数
+  - 客户端断开或收到 SIGTERM 时，等待正在执行的调用完成（`--shutdown-grace`）
+  - 被取消的请求不再返回结果
+  - 新增 write/edit/bash 审计日志（不记录文件内容）
+  - 自检扩充到 28 项
 - **0.2.0**
   - edit/write 保持文件原编码（GBK/GB18030、UTF-8 BOM、UTF-16），无法无损解码的文件拒绝编辑，修复 GBK 文件被 edit 写坏的问题
   - write/edit 改为原子写入，保留文件权限
