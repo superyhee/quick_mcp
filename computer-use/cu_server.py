@@ -66,7 +66,7 @@ from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 
 # ---------------------------------------------------------------- 配置
@@ -488,6 +488,33 @@ def _geom(el):
     return float(p.x), float(p.y), float(s.width), float(s.height)
 
 
+# 这些角色自身常常没有标题，文字放在子元素里（如 Finder 侧边栏：行 → 单元格 → 静态文字）
+_TEXT_FROM_CHILDREN_ROLES = {"AXRow", "AXCell", "AXButton", "AXLink", "AXMenuButton", "AXMenuItem",
+                             "AXRadioButton", "AXCheckBox", "AXPopUpButton", "AXTab", "AXOutlineRow"}
+_CHILD_TEXT_DEPTH = 3
+_CHILD_TEXT_NODES = 12
+
+
+def _child_text(el, ctx=None) -> str:
+    """元素自身没有文字时，按广度优先在子元素里找第一段文字（静态文字的值，或子元素的标题/描述）。
+    最多向下 3 层、查看 12 个节点，计入总节点数，避免拖慢整次遍历。"""
+    queue = [(c, 1) for c in (_ax(el, "AXChildren") or [])]
+    seen = 0
+    while queue and seen < _CHILD_TEXT_NODES:
+        node, d = queue.pop(0)
+        seen += 1
+        if ctx is not None:
+            ctx["nodes"] += 1
+        role = str(_ax(node, "AXRole") or "")
+        for attr in (("AXValue", "AXTitle") if role == "AXStaticText" else ("AXTitle", "AXDescription")):
+            v = _ax(node, attr)
+            if v is not None and isinstance(v, str) and v.strip():
+                return v.strip()[:120]
+        if d < _CHILD_TEXT_DEPTH:
+            queue.extend((c, d + 1) for c in (_ax(node, "AXChildren") or []))
+    return ""
+
+
 def _walk(el, depth, ctx, out):
     if len(out) >= ctx["limit"] or depth > ctx["max_depth"]:
         return
@@ -501,6 +528,8 @@ def _walk(el, depth, ctx, out):
     val = _ax(el, "AXValue")
     label = " / ".join(str(s) for s in (title, desc) if s)
     vstr = "" if val is None else str(val)[:120]
+    if not label and not vstr and str(role) in _TEXT_FROM_CHILDREN_ROLES:
+        label = _child_text(el, ctx)
     roles, text_f = ctx["roles"], ctx["text"]
     ok_role = (not roles) or (role and any(r in str(role).lower() for r in roles))
     ok_text = (not text_f) or (text_f in label.lower()) or (text_f in vstr.lower())
@@ -1170,6 +1199,27 @@ def _unit_tests() -> int:
     out = []
     _walk(object(), 0, ctx, out)
     check("AX 遍历超出时长上限 → 停止并标记 truncated", ctx["truncated"] and not out)
+
+    # 名称从子元素取（Finder 侧边栏：行 → 单元格 → 静态文字）
+    tree = {"row": {"AXRole": "AXRow", "AXChildren": ["cell"]},
+            "cell": {"AXRole": "AXCell", "AXChildren": ["text", "img"]},
+            "text": {"AXRole": "AXStaticText", "AXValue": "Downloads"},
+            "img": {"AXRole": "AXImage", "AXDescription": "folder"},
+            "btn": {"AXRole": "AXButton", "AXChildren": ["icon"]},
+            "icon": {"AXRole": "AXImage", "AXDescription": "关闭"},
+            "empty": {"AXRole": "AXRow", "AXChildren": ["img2"]},
+            "img2": {"AXRole": "AXImage"}}
+    with patch(_ax=lambda el, a: tree.get(el, {}).get(a)):
+        check("行本身没有文字 → 取子元素静态文字", _child_text("row") == "Downloads")
+        check("按钮只有图标 → 取图标描述", _child_text("btn") == "关闭")
+        check("子元素也没有文字 → 返回空", _child_text("empty") == "")
+        ctx = {"limit": 10, "max_depth": 0, "deadline": time.monotonic() + 5, "nodes": 0, "truncated": False,
+               "pid": 1, "roles": ["axrow"], "text": "download"}
+        out = []
+        with patch(_geom=lambda el: (0.0, 0.0, 10.0, 10.0)):
+            _walk("row", 0, ctx, out)
+        check("按 text 过滤时能匹配子元素文字", len(out) == 1 and out[0]["label"] == "Downloads",
+              [o["label"] for o in out])
 
     # 截图标号
     im = PILImage.new("RGB", (200, 100), "white")
