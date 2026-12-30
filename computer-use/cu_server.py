@@ -31,6 +31,11 @@ Quick Computer Use —— macOS 本地 MCP 服务（stdio）
   CU_AX_TIMEOUT      单次辅助功能查询超时（秒），默认 2
   CU_AX_BUDGET       一次读取 UI 元素的总时长上限（秒），默认 8
   CU_FAILSAFE        紧急停止，默认开启：鼠标在任一屏幕角落时拒绝所有鼠标/键盘操作；设为 0 关闭
+  CU_INPROC_APPLESCRIPT  按键/粘贴/菜单的 AppleScript 在本进程内执行（默认 1），不可用时自动回退 osascript
+  CU_INPROC_CAPTURE  截图在本进程内完成（默认 1），不可用时自动回退 screencapture
+  CU_JPEG_QUALITY    返回给模型的截图 JPEG 质量，默认 72
+  CU_OBSERVE_DELAY_MS  observe 截图/读元素前等待界面刷新的时间，默认 300
+  CU_OPEN_APP_TIMEOUT  open_app 最多等应用切到前台的秒数，默认 5
 
 坐标约定:
   - space="screenshot"（默认）：坐标为最近一次 screenshot 返回图片上的像素坐标，服务自动换算。
@@ -59,14 +64,16 @@ import anyio
 import anyio.to_thread
 import ApplicationServices as AS
 import Quartz
+import objc
 from AppKit import (NSDate, NSPasteboard, NSPasteboardItem, NSPasteboardTypeString, NSRunLoop,
                     NSRunningApplication, NSWorkspace)
+from Foundation import NSAppleScript
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 from PIL import Image as PILImage
 from PIL import ImageDraw, ImageFont
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 
 # ---------------------------------------------------------------- 配置
@@ -95,6 +102,12 @@ AX_TIMEOUT = max(0.2, _env_num("CU_AX_TIMEOUT", 2))
 AX_BUDGET = max(0.5, _env_num("CU_AX_BUDGET", 8))
 AX_MAX_NODES = 20000
 FAILSAFE = _env_flag("CU_FAILSAFE", True)
+INPROC_OSA = _env_flag("CU_INPROC_APPLESCRIPT", True)
+INPROC_CAPTURE = _env_flag("CU_INPROC_CAPTURE", True)
+JPEG_QUALITY = int(min(95, max(30, _env_num("CU_JPEG_QUALITY", 72))))
+OBSERVE_DELAY = max(0.0, _env_num("CU_OBSERVE_DELAY_MS", 300) / 1000)
+OPEN_APP_TIMEOUT = max(0.5, _env_num("CU_OPEN_APP_TIMEOUT", 5))
+BATCH_MAX = 30
 CORNER = 3.0                       # 紧急停止的角落判定范围（点）
 for _d in (SHOT_DIR, LOG_DIR):
     _d.mkdir(parents=True, exist_ok=True)
@@ -102,6 +115,8 @@ for _d in (SHOT_DIR, LOG_DIR):
 INSTRUCTIONS = """Tools to see and operate native macOS apps.
 - Prefer get_ui_elements / screenshot(mark=true) + click_element(index) over clicking raw coordinates: it is more accurate and cheaper.
 - After an action that changes the UI, use wait_for (wait until an element appears/disappears) instead of fixed waits, then look again.
+- Every round trip costs seconds. When you already know the next few steps, send them together with run_actions (e.g. click a field, type, press return, wait_for the result) instead of one call per step.
+- Action tools accept observe="elements" (cheapest), "marks" or "screenshot" to return the UI state right after the action, so you do not need a separate screenshot call.
 - Coordinates default to the pixels of the latest screenshot; elements report macOS points (use space="points").
 - If an action is refused with 紧急停止 (emergency stop), the user parked the mouse in a screen corner: stop and ask the user.
 - If refused by CU_ALLOWED_APPS, do not try to work around it; tell the user which app was blocked."""
@@ -136,7 +151,88 @@ def _run(cmd: list[str], timeout: int = 20) -> str:
     return r.stdout.strip()
 
 
+_OSA_CACHE: dict = {}
+_OSA_LOCK = threading.Lock()
+_OSA_MAX_CACHE = 256
+# 未授权、目标应用没运行等错误交给 osascript 再试一次（权限可能按进程记录）；其他脚本错误直接报出
+_OSA_FALLBACK_CODES = {-1743, -1744, -10004, -600, -609}
+_osa_stats = {"inproc": 0, "osascript": 0}
+
+
+class _OsaUnavailable(Exception):
+    pass
+
+
+def _osa_inproc(script: str) -> str:
+    with _OSA_LOCK, objc.autorelease_pool():
+        s = _OSA_CACHE.get(script)
+        if s is None:
+            s = NSAppleScript.alloc().initWithSource_(script)
+            ok, err = s.compileAndReturnError_(None)
+            if not ok:
+                raise _OsaUnavailable(str(err))
+            if len(_OSA_CACHE) < _OSA_MAX_CACHE and len(script) <= 2000:
+                _OSA_CACHE[script] = s
+        res, err = s.executeAndReturnError_(None)
+        if res is None:
+            err = err or {}
+            code = int(err.get("NSAppleScriptErrorNumber", 0) or 0)
+            msg = str(err.get("NSAppleScriptErrorMessage") or err.get("NSAppleScriptErrorBriefMessage") or "未知错误")
+            if code == 0 or code in _OSA_FALLBACK_CODES:
+                raise _OsaUnavailable(f"{code} {msg}")
+            raise RuntimeError(f"osascript 失败: {msg} ({code})")
+        v = res.stringValue()
+        return "" if v is None else str(v).strip()
+
+
+def _osa_compile(script: str) -> bool:
+    """只编译并缓存，不执行（用于预热，不会发出任何按键）"""
+    with _OSA_LOCK, objc.autorelease_pool():
+        if script in _OSA_CACHE:
+            return True
+        s = NSAppleScript.alloc().initWithSource_(script)
+        ok, _ = s.compileAndReturnError_(None)
+        if ok and len(_OSA_CACHE) < _OSA_MAX_CACHE:
+            _OSA_CACHE[script] = s
+        return bool(ok)
+
+
+def _key_script(code_or_char: str, using: str = "") -> str:
+    return f'tell application "System Events" to {code_or_char}{using}'
+
+
+def _paste_script(enter: bool) -> str:
+    return 'tell application "System Events"\nkeystroke "v" using {command down}\n' + ("key code 36\n" if enter else "") + "end tell"
+
+
+def _warm_up() -> None:
+    """服务启动后在后台预热：第一次编译脚本、连接 System Events 要 0.7-1 秒，提前做掉。
+    只编译常用脚本，再执行一次只读查询（获取前台进程名），不会发出按键。"""
+    if not INPROC_OSA:
+        return
+    t0 = time.monotonic()
+    try:
+        for enter in (False, True):
+            _osa_compile(_paste_script(enter))
+        for k in ("return", "tab", "esc", "space", "delete", "up", "down", "left", "right"):
+            _osa_compile(_key_script(f"key code {_KEYCODES[k]}"))
+        _osa_inproc('tell application "System Events" to get name of first process whose frontmost is true')
+        _log("warm_up", ms=round((time.monotonic() - t0) * 1000), cached=len(_OSA_CACHE))
+    except Exception as e:
+        _log("warm_up_failed", error=str(e)[:200])
+
+
 def _osa(script: str) -> str:
+    """执行 AppleScript。默认在本进程内执行并缓存编译结果，省掉每次启动 osascript 进程的开销；
+    权限不足或进程内执行不可用时回退到 /usr/bin/osascript。"""
+    if INPROC_OSA:
+        try:
+            out = _osa_inproc(script)
+            _osa_stats["inproc"] += 1
+            return out
+        except _OsaUnavailable:
+            pass
+    _osa_stats["osascript"] += 1
     return _run(["/usr/bin/osascript", "-e", script])
 
 
@@ -316,7 +412,25 @@ def _find_app(name: str):
     for a in apps:
         if n in str(a.localizedName()).lower():
             return a
-    return None
+    fr = _frontmost_app()               # 工作线程里应用列表可能没刷新，刚启动的应用用焦点应用兜底
+    return fr if _app_matches(fr, name) else None
+
+
+def _app_matches(ra, name: str) -> bool:
+    """应用是否就是 name：比较显示名、bundle id、.app 文件名（不区分大小写）"""
+    if ra is None or not name:
+        return False
+    n = name.strip().lower()
+    n = n[:-4] if n.endswith(".app") else n
+    keys = _app_keys(ra)
+    try:
+        url = ra.bundleURL()
+        if url is not None:
+            f = str(url.lastPathComponent()).lower()
+            keys.add(f[:-4] if f.endswith(".app") else f)
+    except Exception:
+        pass
+    return n in keys
 
 
 # ---------------------------------------------------------------- 鼠标
@@ -390,7 +504,7 @@ def _press(combo: str) -> None:
         using = " using {" + ", ".join(_MODS[m] for m in mods) + "}"
     k = key.lower()
     if k in _KEYCODES:
-        _osa(f'tell application "System Events" to key code {_KEYCODES[k]}{using}')
+        _osa(_key_script(f"key code {_KEYCODES[k]}", using))
     elif len(key) == 1:
         _osa(f'tell application "System Events" to keystroke {_q(key.lower() if mods else key)}{using}')
     else:
@@ -398,6 +512,22 @@ def _press(combo: str) -> None:
 
 
 # ---------------------------------------------------------------- 剪贴板
+_PASTE_POLL = 0.025
+_PASTE_MARGIN = 0.03
+
+
+def _focused_value():
+    """当前焦点输入框的文字内容；没有焦点元素或它不提供文字时返回 None"""
+    try:
+        err, el = AS.AXUIElementCopyAttributeValue(_SYSWIDE, "AXFocusedUIElement", None)
+        if err != 0 or el is None:
+            return None
+        v = _ax(el, "AXValue")
+        return str(v) if isinstance(v, str) else None
+    except Exception:
+        return None
+
+
 _TRANSIENT_TYPES = ("org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType",
                     "org.nspasteboard.AutoGeneratedType")
 
@@ -622,6 +752,55 @@ def _draw_marks(im, els, origin, factor) -> list:
     return legend
 
 
+def _cg_to_pil(img):
+    """CGImage → PIL RGB 图片；不认识的像素格式返回 None（调用方回退 screencapture）"""
+    if img is None:
+        return None
+    w, h = Quartz.CGImageGetWidth(img), Quartz.CGImageGetHeight(img)
+    if not w or not h or Quartz.CGImageGetBitsPerPixel(img) != 32:
+        return None
+    info = Quartz.CGImageGetBitmapInfo(img)
+    order = info & Quartz.kCGBitmapByteOrderMask
+    alpha = info & Quartz.kCGBitmapAlphaInfoMask
+    first = (Quartz.kCGImageAlphaPremultipliedFirst, Quartz.kCGImageAlphaNoneSkipFirst, Quartz.kCGImageAlphaFirst)
+    last = (Quartz.kCGImageAlphaPremultipliedLast, Quartz.kCGImageAlphaNoneSkipLast, Quartz.kCGImageAlphaLast)
+    big = (Quartz.kCGBitmapByteOrderDefault, Quartz.kCGBitmapByteOrder32Big)
+    if order == Quartz.kCGBitmapByteOrder32Little and alpha in first:
+        mode = "BGRA"
+    elif order == Quartz.kCGBitmapByteOrder32Little and alpha in last:
+        mode = "ABGR"
+    elif order in big and alpha in last:
+        mode = "RGBA"
+    elif order in big and alpha in first:
+        mode = "ARGB"
+    else:
+        return None
+    data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
+    bpr = Quartz.CGImageGetBytesPerRow(img)
+    return PILImage.frombuffer("RGBA", (w, h), bytes(data), "raw", mode, bpr, 1).convert("RGB")
+
+
+def _capture_inproc(rect=None, window_id=None):
+    """在本进程内截图（比启动 screencapture 快一倍多）。没有屏幕录制权限、接口不可用或出错时返回 None。"""
+    if not INPROC_CAPTURE or not hasattr(Quartz, "CGWindowListCreateImage"):
+        return None
+    try:
+        if not Quartz.CGPreflightScreenCaptureAccess():
+            return None
+        with objc.autorelease_pool():
+            if window_id is not None:
+                img = Quartz.CGWindowListCreateImage(
+                    Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow, int(window_id),
+                    Quartz.kCGWindowImageBoundsIgnoreFraming)
+            else:
+                img = Quartz.CGWindowListCreateImage(
+                    rect, Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID,
+                    Quartz.kCGWindowImageDefault)
+            return _cg_to_pil(img)
+    except Exception:
+        return None
+
+
 def _prune_shots(folder: Path, keep: int) -> None:
     shots = sorted(folder.glob("shot_*.jpg"))
     for old in shots[:len(shots) - keep] if keep > 0 else shots:
@@ -637,24 +816,60 @@ async def _to_thread(fn):
     return await anyio.to_thread.run_sync(fn, **{_RUN_SYNC_KW: True})
 
 
-def _tool(title: str, readonly: bool = False, destructive: bool = False):
+OBSERVE_CHOICES = ("", "none", "elements", "marks", "screenshot")
+_OBSERVE_DOC = ('\n    observe：操作完成后直接返回界面状态，省掉一次单独的调用。"elements" 返回前台应用的可交互元素列表'
+                '（最省 token，之后可直接 click_element(index)），"marks" 返回带编号框的全屏截图，"screenshot" 返回全屏截图；默认不返回。')
+
+
+def _check_observe(kind: str) -> str:
+    k = (kind or "").strip().lower()
+    if k not in OBSERVE_CHOICES:
+        raise ValueError('observe 只能是 "elements"、"marks"、"screenshot" 或留空')
+    return "" if k == "none" else k
+
+
+def _observe(kind: str) -> list:
+    """动作执行后的界面状态（等界面刷新 OBSERVE_DELAY 后再看）"""
+    kind = _check_observe(kind)
+    if not kind:
+        return []
+    if OBSERVE_DELAY:
+        time.sleep(OBSERVE_DELAY)
+    if kind == "elements":
+        return ["界面状态: " + get_ui_elements(role=INTERACTIVE_ROLES, limit=40)]
+    return screenshot(mark=(kind == "marks"), mark_limit=40)
+
+
+def _tool(title: str, readonly: bool = False, destructive: bool = False, observable: bool = False):
     """注册为异步 MCP 工具：实际工作放到线程里，不阻塞其他请求，也能被客户端取消；
-    非只读工具（鼠标/键盘等）共用一把锁，按顺序执行。返回原同步函数，便于测试直接调用。"""
+    非只读工具（鼠标/键盘等）共用一把锁，按顺序执行。observable=True 时多一个 observe 参数，
+    动作完成后顺带返回界面状态。返回原同步函数，便于测试和 run_actions 直接调用。"""
     ann = ToolAnnotations(title=title, readOnlyHint=readonly,
                           destructiveHint=None if readonly else destructive, openWorldHint=False)
 
     def deco(fn):
-        def runner(*a, **kw):
+        def runner(kw, observe=""):
+            obs = _check_observe(observe)          # 先校验，避免动作做完了才报参数错
             if readonly:
-                return fn(*a, **kw)
+                return fn(**kw)
             with _input_lock:
-                return fn(*a, **kw)
+                res = fn(**kw)
+                if not obs:
+                    return res
+                return [res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)] + _observe(obs)
 
         @functools.wraps(fn)
-        async def wrapper(*a, **kw):
+        async def wrapper(**kw):
+            obs = kw.pop("observe", "") if observable else ""
             _pump()
-            return await _to_thread(functools.partial(runner, *a, **kw))
+            return await _to_thread(functools.partial(runner, kw, obs))
 
+        if observable:
+            sig = inspect.signature(fn)
+            params = list(sig.parameters.values()) + [
+                inspect.Parameter("observe", inspect.Parameter.KEYWORD_ONLY, default="", annotation=str)]
+            wrapper.__signature__ = sig.replace(parameters=params, return_annotation=inspect.Signature.empty)
+            wrapper.__doc__ = (fn.__doc__ or "") + _OBSERVE_DOC
         mcp.tool(annotations=ann)(wrapper)
         return fn
     return deco
@@ -696,6 +911,8 @@ def check_permissions(request: bool = False) -> str:
         "allowed_apps": sorted(ALLOWED) or "未限制",
         "clipboard_read": (not ALLOWED) or CLIPBOARD_READ,
         "failsafe(紧急停止)": FAILSAFE,
+        "speed": {"inproc_applescript": INPROC_OSA, "inproc_capture": INPROC_CAPTURE, "jpeg_quality": JPEG_QUALITY,
+                  "applescript_calls": dict(_osa_stats)},
         "keep_screenshots": KEEP_SHOTS,
         "work_dir": str(HOME),
     }
@@ -711,59 +928,72 @@ def screenshot(app: str = "", window_title: str = "", region: list[float] | None
     之后直接 click_element(index) 点击对应编号，比按坐标点击更准。mark_role 可指定角色（逗号分隔）。
     之后 click 等工具的默认坐标即为这张图上的像素坐标。"""
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
-    fd, raw_s = tempfile.mkstemp(prefix="cu_raw_", suffix=".png")
-    os.close(fd)
-    raw = Path(raw_s)
     origin, width_pts, target = (0.0, 0.0), None, "main_display"
     mark_app = app
-    try:
-        if app or window_title:
-            cand = []
-            for w in _windows():
-                owner = str(w.get("kCGWindowOwnerName", "") or "")
-                title = str(w.get("kCGWindowName", "") or "")
-                if w.get("kCGWindowLayer", 0) != 0:
-                    continue
-                if app and app.lower() not in owner.lower():
-                    continue
-                if window_title and window_title.lower() not in title.lower():
-                    continue
-                cand.append(w)
-            if not cand:
-                raise RuntimeError("没找到匹配的窗口，可先用 list_windows 查看")
-            w = cand[0]
-            bd = w["kCGWindowBounds"]
-            origin, width_pts = (float(bd["X"]), float(bd["Y"])), float(bd["Width"])
-            target = f'{w.get("kCGWindowOwnerName")} - {w.get("kCGWindowName")}'
-            mark_app = mark_app or str(w.get("kCGWindowOwnerName", ""))
-            _run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(w["kCGWindowNumber"]), str(raw)])
-        elif region:
-            x, y, rw, rh = [float(v) for v in region]
-            origin, width_pts, target = (x, y), rw, f"region {region}"
-            _run(["/usr/sbin/screencapture", "-x", "-R", f"{x},{y},{rw},{rh}", str(raw)])
-        elif display and display > 0:
-            ds = _displays()
-            if display > len(ds):
-                raise ValueError(f"只有 {len(ds)} 块屏幕，display 取 1-{len(ds)}")
-            b = ds[display - 1][1]
-            origin, width_pts, target = (float(b.origin.x), float(b.origin.y)), float(b.size.width), f"display {display}"
-            _run(["/usr/sbin/screencapture", "-x", "-D", str(display), str(raw)])
-        else:
-            b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
-            width_pts = float(b.size.width)
-            _run(["/usr/sbin/screencapture", "-x", "-m", str(raw)])
-        if not raw.exists() or raw.stat().st_size == 0:
-            raise RuntimeError("截图失败：请检查「屏幕录制」权限（check_permissions）")
-        im = PILImage.open(raw).convert("RGB")
-    finally:
-        raw.unlink(missing_ok=True)
+    win_id, rect, sc_args = None, None, []
+    if app or window_title:
+        cand = []
+        for w in _windows():
+            owner = str(w.get("kCGWindowOwnerName", "") or "")
+            title = str(w.get("kCGWindowName", "") or "")
+            if w.get("kCGWindowLayer", 0) != 0:
+                continue
+            if app and app.lower() not in owner.lower():
+                continue
+            if window_title and window_title.lower() not in title.lower():
+                continue
+            cand.append(w)
+        if not cand:
+            raise RuntimeError("没找到匹配的窗口，可先用 list_windows 查看")
+        w = cand[0]
+        bd = w["kCGWindowBounds"]
+        origin, width_pts = (float(bd["X"]), float(bd["Y"])), float(bd["Width"])
+        target = f'{w.get("kCGWindowOwnerName")} - {w.get("kCGWindowName")}'
+        mark_app = mark_app or str(w.get("kCGWindowOwnerName", ""))
+        win_id = int(w["kCGWindowNumber"])
+        sc_args = ["-o", "-l", str(win_id)]
+    elif region:
+        x, y, rw, rh = [float(v) for v in region]
+        origin, width_pts, target = (x, y), rw, f"region {region}"
+        rect = Quartz.CGRectMake(x, y, rw, rh)
+        sc_args = ["-R", f"{x},{y},{rw},{rh}"]
+    elif display and display > 0:
+        ds = _displays()
+        if display > len(ds):
+            raise ValueError(f"只有 {len(ds)} 块屏幕，display 取 1-{len(ds)}")
+        b = ds[display - 1][1]
+        origin, width_pts, target = (float(b.origin.x), float(b.origin.y)), float(b.size.width), f"display {display}"
+        rect = b
+        sc_args = ["-D", str(display)]
+    else:
+        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        width_pts = float(b.size.width)
+        rect = b
+        sc_args = ["-m"]
+    t_cap = time.perf_counter()
+    im = _capture_inproc(rect=rect, window_id=win_id)
+    capture = "inproc"
+    if im is None:
+        capture = "screencapture"
+        fd, raw_s = tempfile.mkstemp(prefix="cu_raw_", suffix=".png")
+        os.close(fd)
+        raw = Path(raw_s)
+        try:
+            _run(["/usr/sbin/screencapture", "-x", *sc_args, str(raw)])
+            if not raw.exists() or raw.stat().st_size == 0:
+                raise RuntimeError("截图失败：请检查「屏幕录制」权限（check_permissions）")
+            im = PILImage.open(raw).convert("RGB")
+        finally:
+            raw.unlink(missing_ok=True)
+    capture_ms = round((time.perf_counter() - t_cap) * 1000)
     tw = max(1, min(max_width or MAX_W, int(width_pts)))
     th = round(im.height * tw / im.width)
-    im = im.resize((tw, th), PILImage.LANCZOS)
+    if (tw, th) != im.size:
+        im = im.resize((tw, th), PILImage.BILINEAR)
     _state["factor"] = width_pts / tw
     _state["origin"] = origin
     meta = {"target": target, "image_size": [tw, th], "points_per_pixel": round(_state["factor"], 4),
-            "origin_points": origin}
+            "origin_points": origin, "capture": capture, "capture_ms": capture_ms}
     if mark:
         name, els, truncated = _query_elements(mark_app, mark_role or INTERACTIVE_ROLES, "", 14,
                                                max(1, min(int(mark_limit), 200)), False)
@@ -772,7 +1002,7 @@ def screenshot(app: str = "", window_title: str = "", region: list[float] | None
         if truncated:
             meta["marks_truncated"] = True
     buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=72)
+    im.save(buf, "JPEG", quality=JPEG_QUALITY)
     data = buf.getvalue()
     if KEEP_SHOTS > 0:
         (SHOT_DIR / "latest.jpg").write_bytes(data)
@@ -799,7 +1029,7 @@ def get_ui_elements(app: str = "", role: str = "", text: str = "", max_depth: in
     return json.dumps(res, ensure_ascii=False)
 
 
-@_tool("点击界面元素", destructive=True)
+@_tool("点击界面元素", destructive=True, observable=True)
 def click_element(index: int = -1, app: str = "", role: str = "", text: str = "", action: str = "press") -> str:
     """点击 UI 元素：传 index（来自最近一次 get_ui_elements / screenshot(mark=true) / wait_for），或传 role/text 自动查找第一个匹配项。
     点击前会重新读取元素：已消失则拒绝并要求重新获取，位置变化则按新位置点击。
@@ -838,7 +1068,7 @@ def click_element(index: int = -1, app: str = "", role: str = "", text: str = ""
     return f"已点击 {e['role']}「{e['label'] or e['value']}」({how}){note}"
 
 
-@_tool("鼠标点击", destructive=True)
+@_tool("鼠标点击", destructive=True, observable=True)
 def click(x: float, y: float, button: str = "left", count: int = 1, modifiers: str = "",
           space: str = "screenshot") -> str:
     """鼠标点击。button: left/right/middle；count=2 为双击；modifiers 例 "cmd" / "shift+cmd"。
@@ -851,7 +1081,7 @@ def click(x: float, y: float, button: str = "left", count: int = 1, modifiers: s
     return f"已{'双' if count == 2 else ''}点击 ({px:.0f},{py:.0f}) points"
 
 
-@_tool("移动鼠标")
+@_tool("移动鼠标", observable=True)
 def move_mouse(x: float, y: float, space: str = "screenshot") -> str:
     """移动鼠标（用于悬停显示菜单/提示）。"""
     _failsafe()
@@ -860,7 +1090,7 @@ def move_mouse(x: float, y: float, space: str = "screenshot") -> str:
     return f"鼠标已移至 ({px:.0f},{py:.0f})"
 
 
-@_tool("拖拽", destructive=True)
+@_tool("拖拽", destructive=True, observable=True)
 def drag(x1: float, y1: float, x2: float, y2: float, space: str = "screenshot", duration_ms: int = 400) -> str:
     """从 (x1,y1) 拖拽到 (x2,y2)。"""
     _failsafe()
@@ -879,7 +1109,7 @@ def drag(x1: float, y1: float, x2: float, y2: float, space: str = "screenshot", 
     return f"已拖拽 {a} → {b}"
 
 
-@_tool("滚动")
+@_tool("滚动", observable=True)
 def scroll(direction: str = "down", amount: int = 5, x: float | None = None, y: float | None = None,
            space: str = "screenshot") -> str:
     """滚动。direction: up/down/left/right；amount 为行数；可指定 x,y 先把鼠标移到要滚动的区域。"""
@@ -897,33 +1127,50 @@ def scroll(direction: str = "down", amount: int = 5, x: float | None = None, y: 
     return f"已滚动 {direction} {amount}"
 
 
-@_tool("输入文字", destructive=True)
+@_tool("输入文字", destructive=True, observable=True)
 def type_text(text: str, method: str = "paste", press_enter: bool = False) -> str:
     """在当前光标处输入文字。method="paste"（默认，经剪贴板粘贴，支持中文/emoji；完成后完整恢复原剪贴板，
     包括图片和富文本）或 "keystroke"（逐字键入，仅 ASCII，用于禁止粘贴的输入框）。密码框会拦截合成输入，需用户手动输入。"""
     _failsafe()
     _guard_focus("type_text")
     note = ""
+    enter = "key code 36\n" if press_enter else ""
+    waited_ms, confirmed = 0, None
     if method == "keystroke":
-        _osa(f'tell application "System Events" to keystroke {_q(text)}')
+        _osa(f'tell application "System Events"\nkeystroke {_q(text)}\n{enter}end tell')
     else:
         snap = _pb_snapshot()
+        before = _focused_value()
         _pb_set(text, transient=True)
         mine = _pb().changeCount()
-        time.sleep(0.05)
-        _press("cmd+v")
-        time.sleep(PASTE_DELAY)
+        # 粘贴和回车放在同一段脚本里，少一次调用
+        _osa(_paste_script(press_enter))
+        t0 = time.monotonic()
+        confirmed = False
+        if before is not None:
+            # 输入框的内容变了，说明目标应用已经读走剪贴板，可以马上恢复；最多等 PASTE_DELAY
+            deadline = t0 + PASTE_DELAY
+            while time.monotonic() < deadline:
+                v = _focused_value()
+                if v is not None and v != before:
+                    confirmed = True
+                    break
+                time.sleep(_PASTE_POLL)
+            if confirmed:
+                time.sleep(_PASTE_MARGIN)
+        else:
+            time.sleep(PASTE_DELAY)            # 读不到输入框内容的应用（部分 Electron/Office 画布），按固定时间等
+        waited_ms = round((time.monotonic() - t0) * 1000)
         if _pb().changeCount() == mine:
             _pb_restore(snap)
         else:
             note = "（输入期间剪贴板被其他程序修改，为避免覆盖，没有恢复原剪贴板）"
-    if press_enter:
-        _press("return")
-    _log("type_text", chars=len(text), method=method, enter=press_enter, clipboard_restored=not note)
+    _log("type_text", chars=len(text), method=method, enter=press_enter, clipboard_restored=not note,
+         waited_ms=waited_ms, paste_confirmed=confirmed)
     return f"已输入 {len(text)} 个字符{note}"
 
 
-@_tool("按键", destructive=True)
+@_tool("按键", destructive=True, observable=True)
 def press_key(keys: str) -> str:
     """按键或组合键，如 "return"、"esc"、"tab"、"cmd+s"、"cmd+shift+4"、"down"。"""
     _failsafe()
@@ -933,7 +1180,7 @@ def press_key(keys: str) -> str:
     return f"已按下 {keys}"
 
 
-@_tool("打开应用")
+@_tool("打开应用", observable=True)
 def open_app(name: str) -> str:
     """启动应用并切到前台（已运行则直接激活）。中文/英文应用名均可，如 "备忘录"、"Notes"、"Microsoft Excel"。"""
     _failsafe()
@@ -941,6 +1188,8 @@ def open_app(name: str) -> str:
         ra = _find_app(name)
         if not (ra is not None and _is_allowed(ra)):
             _deny("open_app", name)
+    before = _frontmost_app()
+    before_pid = before.processIdentifier() if before is not None else None
     try:
         _run(["/usr/bin/open", "-a", name])
     except RuntimeError:
@@ -948,9 +1197,24 @@ def open_app(name: str) -> str:
         if ra is None:
             raise
         ra.activateWithOptions_(1 << 1)
-    time.sleep(1.0)
-    _log("open_app", name=name)
-    return f"已打开/激活 {name}，当前前台: {_frontmost_name()}"
+    # 不再固定等 1 秒：应用切到前台（名称匹配，或前台换成了别的应用）就返回，最多等 OPEN_APP_TIMEOUT
+    t0 = time.monotonic()
+    ok, fr = False, None
+    while time.monotonic() - t0 < OPEN_APP_TIMEOUT:
+        fr = _frontmost_app()
+        pid = fr.processIdentifier() if fr is not None else None
+        if _app_matches(fr, name) or (pid is not None and pid != before_pid and time.monotonic() - t0 > 0.1):
+            ok = True
+            break
+        time.sleep(0.05)
+    if ok:
+        time.sleep(0.15)                       # 等窗口激活、拿到键盘焦点
+    waited = round((time.monotonic() - t0) * 1000)
+    _log("open_app", name=name, waited_ms=waited, ok=ok)
+    front = _app_name(fr) or _frontmost_name()
+    if not ok:
+        return f"已请求打开 {name}，但 {OPEN_APP_TIMEOUT:g} 秒内没有切到前台（当前前台: {front}），请截图确认"
+    return f"已打开/激活 {name}，当前前台: {front}（{waited}ms）"
 
 
 @_tool("列出窗口", readonly=True)
@@ -970,7 +1234,7 @@ def list_windows(app: str = "") -> str:
     return json.dumps({"frontmost": _frontmost_name(), "windows": rows}, ensure_ascii=False)
 
 
-@_tool("点击菜单", destructive=True)
+@_tool("点击菜单", destructive=True, observable=True)
 def click_menu(app: str, path: str) -> str:
     """点击菜单栏菜单项，path 用 " > " 分隔，如 "文件 > 导出为 > PDF…" 或 "File > Save As..."。"""
     _failsafe()
@@ -1014,19 +1278,14 @@ async def wait(ms: int = 800) -> str:
     return f"已等待 {ms}ms"
 
 
-@mcp.tool(annotations=ToolAnnotations(title="等待界面元素", readOnlyHint=True, openWorldHint=False))
-async def wait_for(text: str = "", role: str = "", app: str = "", gone: bool = False,
-                   timeout_ms: int = 10000, interval_ms: int = 400) -> str:
-    """等到界面上出现（gone=false）或消失（gone=true）匹配 text/role 的元素再返回，最长 timeout_ms（≤60000）。
-    比固定时长的 wait 更快更稳。出现时返回匹配的元素，可直接 click_element(index)。"""
+def _wait_for_sync(text: str = "", role: str = "", app: str = "", gone: bool = False,
+                   timeout_ms: int = 10000, interval_ms: int = 400, _stop=None) -> str:
     if not text and not role:
         raise ValueError("text 和 role 至少传一个")
     t0 = time.monotonic()
     deadline = t0 + max(0, min(int(timeout_ms), 60000)) / 1000
     while True:
-        _pump()
-        name, els, _ = await _to_thread(
-            lambda: _query_elements(app, role, text, 14, 20, False, store=not gone))
+        name, els, _ = _query_elements(app, role, text, 14, 20, False, store=not gone)
         if bool(els) != gone:
             res = {"app": name, "found": not gone, "elapsed_ms": round((time.monotonic() - t0) * 1000)}
             if not gone:
@@ -1034,7 +1293,130 @@ async def wait_for(text: str = "", role: str = "", app: str = "", gone: bool = F
             return json.dumps(res, ensure_ascii=False)
         if time.monotonic() >= deadline:
             raise TimeoutError(f"{timeout_ms}ms 内元素仍{'存在' if gone else '没有出现'}（{app or '前台应用'} role={role} text={text}）")
-        await anyio.sleep(max(0.1, interval_ms / 1000))
+        pause = max(0.1, interval_ms / 1000)
+        if _stop is not None:
+            if _stop.wait(pause):
+                raise RuntimeError("已取消")
+        else:
+            time.sleep(pause)
+
+
+def _wait_sync(ms: int = 800, _stop=None) -> str:
+    ms = max(0, min(int(ms), 10000))
+    if _stop is not None:
+        if _stop.wait(ms / 1000):
+            raise RuntimeError("已取消")
+    else:
+        time.sleep(ms / 1000)
+    return f"已等待 {ms}ms"
+
+
+@mcp.tool(annotations=ToolAnnotations(title="等待界面元素", readOnlyHint=True, openWorldHint=False))
+async def wait_for(text: str = "", role: str = "", app: str = "", gone: bool = False,
+                   timeout_ms: int = 10000, interval_ms: int = 400) -> str:
+    """等到界面上出现（gone=false）或消失（gone=true）匹配 text/role 的元素再返回，最长 timeout_ms（≤60000）。
+    比固定时长的 wait 更快更稳。出现时返回匹配的元素，可直接 click_element(index)。"""
+    stop = threading.Event()
+    _pump()
+    try:
+        return await _to_thread(functools.partial(_wait_for_sync, text, role, app, gone, timeout_ms,
+                                                  interval_ms, stop))
+    except anyio.get_cancelled_exc_class():
+        stop.set()
+        raise
+
+
+_BATCH_FUNCS = {
+    "click": click, "click_element": click_element, "move_mouse": move_mouse, "drag": drag, "scroll": scroll,
+    "type_text": type_text, "press_key": press_key, "open_app": open_app, "click_menu": click_menu,
+    "get_ui_elements": get_ui_elements, "wait": _wait_sync, "wait_for": _wait_for_sync,
+}
+
+
+def _short(r, limit: int = 1500) -> str:
+    t = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False, default=str)
+    return t if len(t) <= limit else t[:limit] + f"…（共 {len(t)} 字符，已截断）"
+
+
+def _run_actions(actions, observe: str, stop) -> list:
+    obs = _check_observe(observe)
+    if not isinstance(actions, list) or not actions:
+        raise ValueError('actions 不能为空，例如 [{"action": "click", "x": 100, "y": 200}]')
+    if len(actions) > BATCH_MAX:
+        raise ValueError(f"一次最多 {BATCH_MAX} 步，当前 {len(actions)} 步，请拆成几批")
+    plan = []
+    for i, a in enumerate(actions, 1):            # 先检查全部步骤，有错一步都不执行
+        if not isinstance(a, dict):
+            raise ValueError(f'第 {i} 步必须是对象，例如 {{"action": "press_key", "keys": "return"}}')
+        a = dict(a)
+        name = a.pop("action", None) or a.pop("tool", None)
+        args = a.pop("args", None)
+        if args is None:
+            args = a
+        elif a:
+            raise ValueError(f"第 {i} 步：参数要么都放在 args 里，要么直接写在步骤里，不要混用")
+        if name not in _BATCH_FUNCS:
+            raise ValueError(f"第 {i} 步：不支持的 action「{name}」，可用: {', '.join(_BATCH_FUNCS)}")
+        if not isinstance(args, dict):
+            raise ValueError(f"第 {i} 步：args 必须是对象")
+        if "observe" in args or "_stop" in args:
+            raise ValueError(f"第 {i} 步：步骤里不能用 observe，请用 run_actions 的 observe 参数")
+        fn = _BATCH_FUNCS[name]
+        try:
+            inspect.signature(fn).bind(**args)
+        except TypeError as e:
+            raise ValueError(f"第 {i} 步（{name}）参数不对: {e}")
+        plan.append((name, fn, args))
+    results, t0, status = [], time.monotonic(), "ok"
+    for i, (name, fn, args) in enumerate(plan, 1):
+        if stop.is_set():
+            status = "cancelled"
+            break
+        ts = time.monotonic()
+        try:
+            kw = dict(args, _stop=stop) if fn in (_wait_sync, _wait_for_sync) else args
+            r = fn(**kw)
+            results.append({"step": i, "action": name, "ok": True, "ms": round((time.monotonic() - ts) * 1000),
+                            "result": _short(r, 6000 if name in ("get_ui_elements", "wait_for") else 1500)})
+        except Exception as e:
+            results.append({"step": i, "action": name, "ok": False, "ms": round((time.monotonic() - ts) * 1000),
+                            "error": f"{type(e).__name__}: {e}"[:600]})
+            status = "cancelled" if stop.is_set() else "failed"
+            break
+    done = sum(1 for r in results if r["ok"])
+    summary = {"status": status, "steps": len(plan), "done": done,
+               "elapsed_ms": round((time.monotonic() - t0) * 1000), "results": results}
+    if done + (status == "failed") < len(plan):
+        summary["skipped"] = len(plan) - done - (1 if status == "failed" else 0)
+    _log("run_actions", steps=len(plan), done=done, status=status, ms=summary["elapsed_ms"],
+         actions=[n for n, _, _ in plan])
+    out = [json.dumps(summary, ensure_ascii=False)]
+    if obs and status != "cancelled":
+        out += _observe(obs)                      # 失败时也看一眼界面，方便判断原因
+    return out
+
+
+@mcp.tool(annotations=ToolAnnotations(title="批量执行", readOnlyHint=False, destructiveHint=True, openWorldHint=False))
+async def run_actions(actions: list[dict], observe: str = "") -> list:
+    """一次调用按顺序执行多个动作，省掉每步之间的来回调用（每次来回都要等模型几秒）。
+    每一步是一个对象：{"action": 工具名, ...该工具的参数}，例如
+    [{"action": "click_element", "index": 3}, {"action": "type_text", "text": "季度汇报"},
+     {"action": "press_key", "keys": "return"}, {"action": "wait_for", "text": "已保存", "timeout_ms": 5000}]
+    可用的 action：click、click_element、move_mouse、drag、scroll、type_text、press_key、open_app、click_menu、
+    get_ui_elements、wait、wait_for。最多 30 步；执行前先检查全部步骤，任何一步出错就停下，后面的步骤不执行，
+    结果里会写明第几步失败、原因和每步耗时。白名单、紧急停止对每一步照常生效。
+    observe="elements" / "marks" / "screenshot"：全部执行完后直接返回界面状态。"""
+    stop = threading.Event()
+    _pump()
+
+    def work():
+        with _input_lock:
+            return _run_actions(actions, observe, stop)
+    try:
+        return await _to_thread(work)
+    except anyio.get_cancelled_exc_class():
+        stop.set()
+        raise
 
 
 # ---------------------------------------------------------------- 纯逻辑测试（--test）
@@ -1155,7 +1537,7 @@ def _unit_tests() -> int:
                     seen["types"] = [str(t) for t in pb.types()]
                     seen["text"] = pb.stringForType_(NSPasteboardTypeString)
                 return ""
-            with patch(_PB_OVERRIDE=pb, _osa=fake_osa, ALLOWED=set()):
+            with patch(_PB_OVERRIDE=pb, _osa=fake_osa, ALLOWED=set(), _focused_value=lambda: None):
                 r = type_text("你好 🚗")
             after = {t: (bytes(pb.dataForType_(t)) if pb.dataForType_(t) is not None else None) for t in before}
             check("粘贴时剪贴板里是要输入的文字", seen.get("text") == "你好 🚗")
@@ -1166,7 +1548,7 @@ def _unit_tests() -> int:
                 if "keystroke \"v\"" in s:
                     pb.clearContents(); pb.setString_forType_("用户新复制的", NSPasteboardTypeString)
                 return ""
-            with patch(_PB_OVERRIDE=pb, _osa=user_copies, ALLOWED=set()):
+            with patch(_PB_OVERRIDE=pb, _osa=user_copies, ALLOWED=set(), _focused_value=lambda: None):
                 r = type_text("abc")
             check("期间用户复制了新内容 → 不覆盖", pb.stringForType_(NSPasteboardTypeString) == "用户新复制的", r)
         finally:
@@ -1192,6 +1574,124 @@ def _unit_tests() -> int:
         with patch(ALLOWED={"textedit"}, _app_by_pid=lambda pid: finder,
                    _state={"factor": 1.0, "origin": (0, 0), "elements": [cached], "elements_app": "Finder"}):
             check("click_element 元素属于非白名单应用 → 拒绝", raises(lambda: click_element(0), PermissionError))
+
+    # 进程内 AppleScript：成功、权限不足回退 osascript、脚本错误直接报出
+    real_osa = g["_osa"]
+
+    class FakeRes:
+        def __init__(self, v): self.v = v
+        def stringValue(self): return self.v
+
+    class FakeScript:
+        outcome = (FakeRes(" ok "), None)
+        made = 0
+        @classmethod
+        def alloc(cls):
+            cls.made += 1
+            return cls()
+        def initWithSource_(self, src): return self
+        def compileAndReturnError_(self, e): return (True, None)
+        def executeAndReturnError_(self, e): return FakeScript.outcome
+
+    runs2 = []
+    with patch(NSAppleScript=FakeScript, _OSA_CACHE={}, INPROC_OSA=True,
+               _run=lambda cmd, timeout=20: runs2.append(cmd) or "from osascript"):
+        check("进程内 AppleScript 执行成功", real_osa("x") == "ok" and not runs2)
+        real_osa("x")
+        check("同一段脚本只编译一次（缓存）", FakeScript.made == 1)
+        FakeScript.outcome = (None, {"NSAppleScriptErrorNumber": -1743, "NSAppleScriptErrorMessage": "Not authorized"})
+        check("权限不足 → 回退 osascript", real_osa("y") == "from osascript" and len(runs2) == 1)
+        FakeScript.outcome = (None, {"NSAppleScriptErrorNumber": -1728, "NSAppleScriptErrorMessage": "Can't get menu item"})
+        check("脚本本身出错 → 直接报错，不重复执行", raises(lambda: real_osa("z"), RuntimeError, "Can't get menu item")
+              and len(runs2) == 1)
+    with patch(INPROC_OSA=False, _run=lambda cmd, timeout=20: runs2.append(cmd) or "sub"):
+        check("CU_INPROC_APPLESCRIPT=0 → 用 osascript", real_osa("w") == "sub")
+
+    # 进程内截图：CGImage → PIL（两种像素排列）
+    cs = Quartz.CGColorSpaceCreateDeviceRGB()
+    ok_px = True
+    for info, rgb in ((Quartz.kCGImageAlphaPremultipliedFirst | Quartz.kCGBitmapByteOrder32Little, (1, 0, 0)),
+                      (Quartz.kCGImageAlphaPremultipliedLast | Quartz.kCGBitmapByteOrderDefault, (0, 1, 0))):
+        ctx = Quartz.CGBitmapContextCreate(None, 5, 3, 8, 20, cs, info)
+        Quartz.CGContextSetRGBFillColor(ctx, *rgb, 1)
+        Quartz.CGContextFillRect(ctx, Quartz.CGRectMake(0, 0, 5, 3))
+        pil = _cg_to_pil(Quartz.CGBitmapContextCreateImage(ctx))
+        ok_px &= pil is not None and pil.size == (5, 3) and pil.getpixel((2, 1)) == tuple(255 * c for c in rgb)
+    check("进程内截图像素转换（BGRA / RGBA）", ok_px)
+    check("截图接口不可用 → 返回 None（回退 screencapture）", _cg_to_pil(None) is None)
+
+    # open_app：切到前台就返回；一直没切过去则按超时返回提示
+    class App2(FakeApp):
+        def bundleURL(self): return None
+    seq = {"n": 0}
+
+    def front():
+        seq["n"] += 1
+        return App2("AWS Quick", "com.amazon.quick", 1) if seq["n"] <= 3 else App2("TextEdit", "com.apple.TextEdit", 7)
+    with patch(_run=lambda cmd, timeout=20: "", _frontmost_app=front, ALLOWED=set(), _log=lambda *a, **k: None,
+               _mouse_pos=lambda: (500.0, 400.0)):
+        t0 = time.monotonic(); r = open_app("TextEdit"); el = time.monotonic() - t0
+        check("open_app 切到前台就返回（不再固定等 1 秒）", el < 0.6 and "TextEdit" in r, f"{el:.2f}s {r}")
+    with patch(_run=lambda cmd, timeout=20: "", _frontmost_app=lambda: App2("AWS Quick", "com.amazon.quick", 1),
+               ALLOWED=set(), _log=lambda *a, **k: None, _mouse_pos=lambda: (500.0, 400.0), OPEN_APP_TIMEOUT=0.3):
+        r = open_app("Nothing")
+        check("open_app 超时 → 返回提示而不是假装成功", "没有切到前台" in r, r)
+    check("应用名匹配 .app 文件名、bundle id", _app_matches(App2("AWS Quick", "com.amazon.quick"), "com.amazon.quick")
+          and not _app_matches(App2("AWS Quick", "x"), "Finder"))
+
+    # run_actions
+    with patch(**base, _focused_value=lambda: None, ALLOWED=set()):
+        stop = threading.Event()
+        scripts.clear(); events.clear()
+        out = _run_actions([{"action": "press_key", "keys": "tab"},
+                            {"action": "click", "x": 5, "y": 5, "space": "points"},
+                            {"action": "wait", "args": {"ms": 10}}], "", stop)
+        summ = json.loads(out[0])
+        check("run_actions 按顺序执行全部步骤", summ["status"] == "ok" and summ["done"] == 3 and scripts and events, summ["status"])
+        scripts.clear()
+        out = _run_actions([{"action": "press_key", "keys": "tab"}, {"action": "press_key", "keys": "cmd+nokey"},
+                            {"action": "press_key", "keys": "return"}], "", stop)
+        summ = json.loads(out[0])
+        check("中途失败就停下，后面的步骤不执行", summ["status"] == "failed" and summ["done"] == 1 and summ["skipped"] == 1
+              and summ["results"][1]["step"] == 2 and len(scripts) == 1, summ)
+        scripts.clear()
+        check("有不支持的 action → 一步都不执行", raises(lambda: _run_actions(
+            [{"action": "press_key", "keys": "a"}, {"action": "rm_rf"}], "", stop), ValueError, "rm_rf") and not scripts)
+        check("参数不对 → 一步都不执行", raises(lambda: _run_actions(
+            [{"action": "press_key", "keys": "a"}, {"action": "click", "x": 1}], "", stop), ValueError, "第 2 步")
+            and not scripts)
+        check("步骤里不能用 observe", raises(lambda: _run_actions(
+            [{"action": "press_key", "keys": "a", "observe": "elements"}], "", stop), ValueError))
+        check("超过 30 步 → 拒绝", raises(lambda: _run_actions([{"action": "wait", "ms": 0}] * 31, "", stop), ValueError))
+        stop.set()
+        summ = json.loads(_run_actions([{"action": "press_key", "keys": "a"}], "", stop)[0])
+        check("已取消 → 不再执行", summ["status"] == "cancelled" and summ["done"] == 0 and not scripts)
+        stop2 = threading.Event()
+        threading.Timer(0.2, stop2.set).start()
+        t0 = time.monotonic()
+        summ = json.loads(_run_actions([{"action": "wait", "ms": 5000}, {"action": "press_key", "keys": "a"}], "", stop2)[0])
+        check("执行中取消 → wait 立即中断，后面不执行", summ["status"] == "cancelled" and time.monotonic() - t0 < 1
+              and not scripts, summ["status"])
+        with patch(_observe=lambda k: ["OBS:" + k]):
+            out = _run_actions([{"action": "press_key", "keys": "a"}], "marks", threading.Event())
+            check("run_actions 执行完返回界面状态", out[-1] == "OBS:marks")
+
+    # type_text：输入框内容变了就恢复剪贴板，不再固定等 500ms
+    pb2 = NSPasteboard.pasteboardWithUniqueName()
+    try:
+        pb2.clearContents(); pb2.setString_forType_("原内容", NSPasteboardTypeString)
+        vals = iter(["", "", "", "你好"])
+        with patch(**base), patch(_PB_OVERRIDE=pb2, ALLOWED=set(), PASTE_DELAY=1.0,
+                                  _focused_value=lambda: next(vals, "你好")):
+            scripts.clear(); t0 = time.monotonic(); type_text("你好", press_enter=True); el = time.monotonic() - t0
+        check("粘贴确认后马上恢复剪贴板", el < 0.4 and pb2.stringForType_(NSPasteboardTypeString) == "原内容", f"{el:.2f}s")
+        check("粘贴和回车合并成一次调用", len(scripts) == 1 and 'keystroke "v"' in scripts[0] and "key code 36" in scripts[0])
+        with patch(**base), patch(_PB_OVERRIDE=pb2, ALLOWED=set(), PASTE_DELAY=0.3, _focused_value=lambda: None):
+            t0 = time.monotonic(); type_text("abc"); el = time.monotonic() - t0
+        check("读不到输入框内容 → 按 CU_PASTE_DELAY_MS 等待", el >= 0.3 and pb2.stringForType_(NSPasteboardTypeString) == "原内容",
+              f"{el:.2f}s")
+    finally:
+        pb2.releaseGlobally()
 
     # AX 遍历总时长上限
     ctx = {"limit": 10, "max_depth": 5, "deadline": time.monotonic() - 1, "nodes": 0, "truncated": False,
@@ -1246,7 +1746,34 @@ def _unit_tests() -> int:
     async def mcp_checks():
         tools = {t.name: t for t in await mcp.list_tools()}
         ro = {n for n, t in tools.items() if t.annotations and t.annotations.readOnlyHint}
-        check("全部 16 个工具都有标注", len(tools) == 16 and all(t.annotations for t in tools.values()), len(tools))
+        check("全部 17 个工具都有标注", len(tools) == 17 and all(t.annotations for t in tools.values()), len(tools))
+        obs_tools = {n for n, t in tools.items() if "observe" in (t.inputSchema.get("properties") or {})}
+        check("9 个动作工具和 run_actions 支持 observe", obs_tools == {"click", "click_element", "move_mouse", "drag", "scroll",
+              "type_text", "press_key", "open_app", "click_menu", "run_actions"}, sorted(obs_tools))
+        ra = tools["run_actions"].inputSchema
+        check("run_actions 参数", ra.get("required") == ["actions"] and ra["properties"]["actions"].get("type") == "array")
+
+        def contents(res):
+            return res[0] if isinstance(res, tuple) else res
+        with patch(_osa=lambda s: scripts.append(s) or "", _log=lambda *a, **k: None, ALLOWED=set(),
+                   _mouse_pos=lambda: (500.0, 400.0), OBSERVE_DELAY=0,
+                   get_ui_elements=lambda **k: '{"app": "TextEdit", "count": 0, "elements": []}'):
+            scripts.clear()
+            res = contents(await mcp.call_tool("press_key", {"keys": "a", "observe": "elements"}))
+            texts = [getattr(c, "text", "") for c in res]
+            check("observe=elements：动作后直接返回界面状态", len(res) == 2 and texts[0] == "已按下 a"
+                  and texts[1].startswith("界面状态:") and len(scripts) == 1, texts)
+            scripts.clear()
+            bad = False
+            try:
+                await mcp.call_tool("press_key", {"keys": "a", "observe": "bogus"})
+            except Exception:
+                bad = True
+            check("observe 取值不对 → 报错且不执行动作", bad and not scripts)
+            res = contents(await mcp.call_tool("run_actions", {"actions": [
+                {"action": "press_key", "keys": "tab"}, {"action": "wait", "ms": 10}], "observe": "elements"}))
+            summ = json.loads(res[0].text)
+            check("通过 MCP 调用 run_actions", summ["status"] == "ok" and summ["done"] == 2 and len(res) == 2, summ)
         check("只读标注正确", ro == {"check_permissions", "screenshot", "get_ui_elements", "list_windows", "wait", "wait_for"},
               sorted(ro))
         with patch(_run=lambda cmd, timeout=20: time.sleep(1.5) or "", _log=lambda *a, **k: None, ALLOWED=set(),
@@ -1287,6 +1814,7 @@ if __name__ == "__main__":
         except Exception as e:
             print("截图失败:", e)
         sys.exit(0)
+    threading.Thread(target=_warm_up, name="warm-up", daemon=True).start()
     _log("server_start", version=VERSION, python=sys.executable, pid=os.getpid(), parent=os.getppid(),
          ax=bool(AS.AXIsProcessTrusted()), allowed=sorted(ALLOWED))
     mcp.run()
